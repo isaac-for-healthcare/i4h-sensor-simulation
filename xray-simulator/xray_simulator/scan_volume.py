@@ -90,6 +90,8 @@ def read_ct(directory, series_uid=None):
         series_uid = ids[0]
     if series_uid not in ids:
         raise ValueError("Selected series_uid was not found")
+    # Record the plain str GDCM reports: yaml.safe_dump cannot represent str subclasses such as pydicom's UID.
+    series_uid = ids[ids.index(series_uid)]
     files = sitk.ImageSeriesReader.GetGDCMSeriesFileNames(str(directory), series_uid)
     reader = sitk.ImageSeriesReader()
     reader.SetFileNames(files)
@@ -287,6 +289,7 @@ class ScanVolume:
     def save(self, output, *, filename="volume.npy"):
         """Write one NumPy file and one YAML sidecar into a new directory."""
         import copy
+        import shutil
 
         import yaml
 
@@ -294,12 +297,17 @@ class ScanVolume:
         if Path(filename).name != filename or not filename.endswith(".npy"):
             raise ValueError("filename must be a simple .npy basename")
         output.mkdir(parents=True, exist_ok=False)
-        path = output / filename
-        np.save(path, self.values, allow_pickle=False)
-        recipe = copy.deepcopy(self.metadata)
-        recipe["output"].update(file=filename, sha256=digest(path))
-        sidecar = output / "volume.yaml"
-        sidecar.write_text(yaml.safe_dump(recipe, sort_keys=False), encoding="utf-8")
+        try:
+            path = output / filename
+            np.save(path, self.values, allow_pickle=False)
+            recipe = copy.deepcopy(self.metadata)
+            recipe["output"].update(file=filename, sha256=digest(path))
+            sidecar = output / "volume.yaml"
+            sidecar.write_text(yaml.safe_dump(recipe, sort_keys=False), encoding="utf-8")
+        except BaseException:
+            # This call created the folder; a partial artifact in it would block every retry.
+            shutil.rmtree(output, ignore_errors=True)
+            raise
         return sidecar
 
 

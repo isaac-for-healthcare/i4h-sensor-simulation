@@ -157,6 +157,34 @@ def test_directory_without_dicom_series_names_the_directory(tmp_path):
         scan.from_dicom(tmp_path / "empty", series_uid="2.25.1")
 
 
+def test_series_uid_as_str_subclass_exports_plain_str(tmp_path):
+    # pydicom reads SeriesInstanceUID as pydicom.uid.UID, a str subclass that yaml.safe_dump cannot represent.
+    class UID(str):
+        pass
+
+    write_dicom(tmp_path / "dicom")
+    series = "2.25.315758790148123413413412341"
+    artifact = scan.export_ct(tmp_path / "dicom", tmp_path / "uid", series_uid=UID(series))
+    assert sorted(p.name for p in artifact.parent.iterdir()) == ["volume.npy", "volume.yaml"]
+    plain = scan.export_ct(tmp_path / "dicom", tmp_path / "str", series_uid=series)
+    assert artifact.read_text() == plain.read_text()
+
+
+def test_failed_save_removes_the_folder_so_a_retry_works(tmp_path):
+    class Unrepresentable(str):
+        pass
+
+    values = np.zeros((2, 3, 4), np.float32)
+    bad = scan.from_array(values, np.eye(4), source={"kind": "numpy", "note": Unrepresentable("x")})
+    with pytest.raises(yaml.representer.RepresenterError):
+        bad.save(tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+    assert scan.from_array(values, np.eye(4)).save(tmp_path / "out").is_file()
+    with pytest.raises(FileExistsError):  # an existing folder is still refused and left as it was
+        bad.save(tmp_path / "out")
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["volume.npy", "volume.yaml"]
+
+
 @pytest.mark.parametrize("spacing_ijk_mm", [(0.8, 0.8, 5.0), (0.8, 0.8, 20.0)])
 def test_resampling_covers_source_without_air_edges(spacing_ijk_mm):
     sitk = pytest.importorskip("SimpleITK")
