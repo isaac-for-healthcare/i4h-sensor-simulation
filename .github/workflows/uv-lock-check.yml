@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: uv lock check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**/pyproject.toml"
+      - "**/uv.lock"
+      - ".github/workflows/uv-lock-check.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "**/pyproject.toml"
+      - "**/uv.lock"
+      - ".github/workflows/uv-lock-check.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Each project below commits a uv.lock. This job fails when a pyproject.toml changes
+# without its lock being regenerated (run `uv lock` in that folder and commit uv.lock).
+# UV_NO_CONFIG ignores any user or system uv config, so only the indexes the project declares are used.
+jobs:
+  lock-check:
+    name: uv.lock is current
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      UV_NO_CONFIG: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Check each project's uv.lock against its pyproject.toml
+        run: |
+          status=0
+          for project in ultrasound-simulator xray-simulator; do
+            echo "::group::$project"
+            if ! (cd "$project" && uv lock --check); then
+              echo "::error file=$project/pyproject.toml::uv.lock is missing or out of date: run 'uv lock' in $project and commit uv.lock"
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $status
