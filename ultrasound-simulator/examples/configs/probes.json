@@ -1,0 +1,34 @@
+{
+  "curvilinear": {
+    "class": "CurvilinearProbe",
+    "kwargs": {
+      "num_elements_x": 256,
+      "sector_angle": 73.0,
+      "radius": 45.0,
+      "frequency": 5.0,
+      "elevational_height": 7.0,
+      "num_el_samples": 10
+    }
+  },
+  "linear": {
+    "class": "LinearArrayProbe",
+    "kwargs": {
+      "num_elements_x": 256,
+      "width": 50.0,
+      "frequency": 7.5,
+      "elevational_height": 5.0,
+      "num_el_samples": 10
+    }
+  },
+  "phased": {
+    "class": "PhasedArrayProbe",
+    "kwargs": {
+      "num_elements_x": 128,
+      "width": 20.0,
+      "sector_angle": 90.0,
+      "frequency": 3.5,
+      "elevational_height": 5.0,
+      "num_el_samples": 10
+    }
+  }
+}

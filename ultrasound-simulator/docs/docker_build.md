@@ -109,6 +109,8 @@ commands also use the container's build directory.
 python examples/sphere_sweep.py         # head-less benchmark
 # OR
 python examples/server.py               # web-GUI on port 8000
+# OR, on a phantom of cubes that needs no mesh download
+python examples/server.py --phantom examples/configs/phantoms/multi_cube.json
 ```
 
 Now open your browser **on the host** at:

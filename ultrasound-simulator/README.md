@@ -36,6 +36,61 @@ The radial IVUS/R-EBUS geometry check and benchmark needs no mesh assets and run
 
 ![Ultrasound Probe Simulation](docs/probe-simulator.jpg)
 
+#### Use your own phantom
+
+`examples/server.py` reads its scene and probes from JSON files. With no arguments it serves the
+abdomen phantom (`examples/configs/phantoms/abdomen.json`) with the probes in
+`examples/configs/probes.json`. `examples/configs/phantoms/multi_cube.json` is a liver cube in
+water holding four smaller cubes of water, fat, muscle and bone; it needs no mesh download:
+
+```bash
+# Bare metal, from ultrasound-simulator/
+uv run examples/server.py --phantom examples/configs/phantoms/multi_cube.json
+# Docker: arguments after the port go to the example
+./build_and_run.sh examples/server.py 8000 --phantom examples/configs/phantoms/multi_cube.json
+```
+
+`--probes` selects another probe file; on bare metal `--host` and `--port` set the address
+(default `0.0.0.0:8000`). `build_and_run.sh` refuses `--host` and `--port`: pass the port as its
+second argument instead.
+
+The config format belongs to this example and may change:
+
+```json
+{
+  "background_material": "water",
+  "mesh_dir": "../my_meshes",
+  "objects": [
+    {"type": "mesh", "file": "Liver.obj", "material": "liver"},
+    {"type": "box", "center": [0, 0, -60], "size": [10, 10, 10], "material": "bone"}
+  ],
+  "initial_pose": {"position": [0, 0, 0], "rotation_deg": [0, 180, 0]}
+}
+```
+
+- `background_material` (default `water`) fills the space outside every object.
+- `objects` is a non-empty list. A `mesh` loads an OBJ file; a `box` is an axis-aligned box
+  with `center` and `size` in mm. Every object is a triangle mesh: spheres are not offered
+  because one world cannot mix sphere and triangle primitives.
+- `material` must be one of the built-in materials `water`, `blood`, `fat`, `liver`, `muscle`
+  and `bone`. Custom acoustic properties are not supported yet.
+- `mesh_dir` (optional) is resolved against the JSON file's directory. Without it, relative
+  mesh files are read from `$ULTRASOUND_MESH_DIR` or `mesh/` in the current directory, as
+  before. An absolute `file` is used as is.
+- `initial_pose` is the probe position in mm and its rotation in degrees.
+- In the probe file, each key names a probe; the first is active at start-up. Each entry has a
+  `class` (`CurvilinearProbe`, `LinearArrayProbe` or `PhasedArrayProbe`) and the `kwargs`
+  passed to it.
+
+Objects may sit inside one outer object, but the simulator tracks only one level of nesting: a
+ray that crosses an inner object and then leaves the outer one continues in the inner object's
+material. So do not nest objects two deep or let inner objects overlap, and make outer objects
+large enough that rays end inside them, as `multi_cube.json` does.
+
+With Docker, custom OBJ files must be inside `ultrasound-simulator/` (the build context) but not
+under `mesh/` or `assets/`, which `.dockerignore` leaves out. `build_and_run.sh` rebuilds the
+image on every run, so edited configs and meshes are picked up.
+
 ### Option 2: Docker
 
 Instructions to build and run the examples in a docker environment can be found in the [`docs/docker_build`](docs/docker_build.md).

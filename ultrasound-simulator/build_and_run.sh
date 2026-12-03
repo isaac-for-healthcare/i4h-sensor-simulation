@@ -16,9 +16,22 @@
 
 set -e  # Exit on error
 
-# Default example to run and port
+# Default example to run and port; any further arguments go to the example, e.g.
+#   ./build_and_run.sh examples/server.py 8000 --phantom examples/configs/phantoms/multi_cube.json
 EXAMPLE="${1:-examples/server.py}"
 PORT="${2:-8000}"
+EXAMPLE_ARGS=("${@:3}")
+
+# The container side of the port mapping is fixed at 8000, so the example must keep its
+# default host and port.
+for arg in "${EXAMPLE_ARGS[@]}"; do
+  case "$arg" in
+    --port|--port=*|--host|--host=*)
+      echo "build_and_run.sh: pass the port as the second argument (the container side is fixed at 8000); --host/--port are not forwarded" >&2
+      exit 1
+      ;;
+  esac
+done
 
 echo "========================================"
 echo "Building Ultrasound Raytracing Container"
@@ -61,6 +74,9 @@ echo "Build completed successfully!"
 echo "========================================"
 echo ""
 echo "Running example: $EXAMPLE"
+if [ ${#EXAMPLE_ARGS[@]} -gt 0 ]; then
+  echo "Example arguments: ${EXAMPLE_ARGS[*]}"
+fi
 if [[ "$EXAMPLE" == *"server.py"* ]]; then
   echo "Server will be available at: http://localhost:$PORT"
 fi
@@ -75,4 +91,4 @@ docker run --rm -it \
   -p $PORT:8000 \
   --name ultrasound_simulator-server \
   ultrasound_simulator:latest \
-  python $EXAMPLE
+  python $EXAMPLE "${EXAMPLE_ARGS[@]}"
