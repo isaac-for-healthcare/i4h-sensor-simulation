@@ -232,7 +232,7 @@ def write_obj(file_name, vertices, indices, normals):
     file_name.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def render_mesh(mesh_factory):
+def render_mesh(mesh_factory, contact_epsilon=0.0):
     """Render one small deterministic frame for a supplied mesh factory."""
     materials = rs.Materials()
     material_id = materials.get_index("fat")
@@ -256,6 +256,7 @@ def render_mesh(mesh_factory):
     sim_params.use_scattering = False
     sim_params.conv_psf = False
     sim_params.b_mode_size = (64, 64)
+    sim_params.contact_epsilon = contact_epsilon
     return simulator.simulate(probe, sim_params)
 
 
@@ -291,3 +292,27 @@ def test_omitted_normals_produce_a_renderable_mesh():
     )
 
     assert image.shape == (64, 64)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("contact_epsilon", [0.0, 1.0])
+def test_contact_epsilon_without_contact_gives_a_black_frame(contact_epsilon):
+    vertices, indices, normals = octahedron_geometry()
+
+    # The probe face is 60 mm from the octahedron, so with a 1 mm contact epsilon no element is
+    # in contact and every path ends at the first hit. That frame has no echo and must sit at the
+    # -60 dB floor (black), not at 0 dB (white). With the contact check off (0) the echo remains.
+    image = render_mesh(
+        lambda material_id: rs.Mesh(
+            vertices=vertices,
+            indices=indices,
+            normals=normals,
+            material_id=material_id,
+        ),
+        contact_epsilon=contact_epsilon,
+    )
+
+    if contact_epsilon > 0.0:
+        assert image.max() <= -60.0
+    else:
+        assert image.max() > -60.0
