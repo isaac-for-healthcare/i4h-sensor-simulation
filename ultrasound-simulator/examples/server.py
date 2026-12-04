@@ -217,7 +217,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     app = create_app(scene_config.load_json(args.phantom), scene_config.load_json(args.probes))
-    app.run(host=args.host, port=args.port, debug=True)
+    app.run(host=args.host, port=args.port, debug=False)
 
 
 if __name__ == "__main__":

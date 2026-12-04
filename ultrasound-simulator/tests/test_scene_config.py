@@ -590,8 +590,8 @@ def test_server_main_defaults_resolve_against_the_examples_dir(server, monkeypat
     assert phantom_cfg[scene_config.CONFIG_DIR_KEY] == str(CONFIG_DIR / "phantoms")
     assert probe_cfg[scene_config.CONFIG_DIR_KEY] == str(CONFIG_DIR)
     assert [obj["file"] for obj in phantom_cfg["objects"]] == [f for f, _ in GOLDEN_ABDOMEN_OBJECTS]
-    assert calls["run"] == {"host": "0.0.0.0", "port": 8000, "debug": True}
+    assert calls["run"] == {"host": "0.0.0.0", "port": 8000, "debug": False}
 
     server.main(["--phantom", str(MULTI_CUBE_JSON), "--host", "127.0.0.1", "--port", "8123"])
     assert calls["configs"][0]["objects"][0]["material"] == "liver"
-    assert calls["run"] == {"host": "127.0.0.1", "port": 8123, "debug": True}
+    assert calls["run"] == {"host": "127.0.0.1", "port": 8123, "debug": False}
