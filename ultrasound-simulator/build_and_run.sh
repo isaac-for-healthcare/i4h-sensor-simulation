@@ -20,6 +20,12 @@ set -e  # Exit on error
 EXAMPLE="${1:-examples/server.py}"
 PORT="${2:-8000}"
 
+if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || ((10#$PORT < 1 || 10#$PORT > 65535)); then
+  echo "Port must be an integer between 1 and 65535." >&2
+  exit 2
+fi
+PORT="$((10#$PORT))"
+
 echo "========================================"
 echo "Building Ultrasound Raytracing Container"
 echo "========================================"
@@ -72,7 +78,7 @@ echo ""
 docker run --rm -it \
   --gpus all \
   -e NVIDIA_DRIVER_CAPABILITIES=all \
-  -p $PORT:8000 \
+  -p "${PORT}:8000" \
   --name ultrasound_simulator-server \
   ultrasound_simulator:latest \
-  python $EXAMPLE
+  python -- "$EXAMPLE"
