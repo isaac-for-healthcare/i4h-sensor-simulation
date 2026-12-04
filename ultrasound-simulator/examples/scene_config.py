@@ -61,7 +61,7 @@ def load_json(path):
 
 def probe_items(probe_cfg):
     """Return the ``(name, entry)`` pairs of a probe config in file order."""
-    return [(key, entry) for key, entry in probe_cfg.items() if not key.startswith("_")]
+    return [(key, entry) for key, entry in probe_cfg.items() if key != CONFIG_DIR_KEY]
 
 
 def box_geometry(center, size):
@@ -128,9 +128,11 @@ def _check_vec3(value, where, key):
     if (
         not isinstance(value, (list, tuple))
         or len(value) != 3
-        or not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value)
+        or not all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in value
+        )
     ):
-        raise ValueError(f"{where}: {key!r} must be a list of 3 numbers, got {value!r}")
+        raise ValueError(f"{where}: {key!r} must be a list of 3 finite numbers, got {value!r}")
 
 
 def validate_phantom(cfg):
@@ -140,6 +142,8 @@ def validate_phantom(cfg):
         ValueError: naming the object index and key of the first problem found.
     """
     _check_material(cfg.get("background_material", "water"), "background_material")
+    if "mesh_dir" in cfg and not isinstance(cfg["mesh_dir"], str):
+        raise ValueError(f"'mesh_dir' must be a string path, got {cfg['mesh_dir']!r}")
 
     objects = cfg.get("objects")
     if not isinstance(objects, list) or not objects:

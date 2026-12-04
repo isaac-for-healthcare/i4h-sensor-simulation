@@ -22,6 +22,11 @@ EXAMPLE="${1:-examples/server.py}"
 PORT="${2:-8000}"
 EXAMPLE_ARGS=("${@:3}")
 
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+  echo "build_and_run.sh: the second argument must be the host port (1-65535), got '$PORT'" >&2
+  exit 1
+fi
+
 # The container side of the port mapping is fixed at 8000, so the example must keep its
 # default host and port.
 for arg in "${EXAMPLE_ARGS[@]}"; do

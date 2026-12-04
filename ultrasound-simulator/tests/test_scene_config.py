@@ -233,6 +233,11 @@ def test_probe_config_is_the_probes_server_py_built_before():
     assert [key for key, _ in scene_config.probe_items(cfg)] == ["curvilinear", "linear", "phased"]
 
 
+def test_probe_items_keeps_probes_whose_names_start_with_an_underscore():
+    cfg = {"_test": {"class": "CurvilinearProbe"}, scene_config.CONFIG_DIR_KEY: "/x"}
+    assert [key for key, _ in scene_config.probe_items(cfg)] == ["_test"]
+
+
 def test_build_probes_keeps_file_order_and_gives_each_probe_its_own_pose():
     rs = FakeRs()
     probes = scene_config.build_probes(load(PROBES_JSON), load(ABDOMEN_JSON), rs)
@@ -371,11 +376,14 @@ def with_change(change):
         (lambda c: c["objects"][3].pop("type"), r"objects\[3\]: missing key 'type'"),
         (lambda c: c["objects"][0].update(type="mesh"), r"objects\[0\]: missing key 'file'"),
         (lambda c: c["objects"][1].update(size=[10, 0, 10]), r"objects\[1\]: 'size' must be > 0"),
-        (lambda c: c["objects"][1].update(center=[1, 2]), r"objects\[1\]: 'center' must be a list of 3 numbers"),
+        (lambda c: c["objects"][1].update(center=[1, 2]), r"objects\[1\]: 'center' must be a list of 3"),
         (lambda c: c.update(objects=[]), "'objects' must be a non-empty list"),
         (lambda c: c.pop("objects"), "'objects' must be a non-empty list"),
         (lambda c: c["initial_pose"].pop("rotation_deg"), "initial_pose: missing key 'rotation_deg'"),
         (lambda c: c["initial_pose"].update(position=[0, 0]), "initial_pose: 'position' must be a list of 3"),
+        (lambda c: c["objects"][1].update(size=[float("inf"), 1, 1]), r"objects\[1\]: 'size' must be a list of 3 finite"),
+        (lambda c: c["objects"][1].update(center=[float("nan"), 0, 0]), r"objects\[1\]: 'center' must be a list of 3 finite"),
+        (lambda c: c.update(mesh_dir=5), "'mesh_dir' must be a string path"),
     ],
 )
 def test_validate_phantom_names_the_object_and_key(change, message):

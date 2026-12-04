@@ -28,6 +28,8 @@ from pathlib import Path
 
 # Add the root directory to Python path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# scene_config sits next to this file; runpy and other launchers do not add this directory.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import numpy as np
 import scene_config
@@ -195,6 +197,7 @@ def create_app(phantom_cfg, probe_cfg, mesh_dir=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         description=(
             "Interactive ultrasound web simulator. Phantom and probe configs are JSON; "
             "see examples/configs/ and the README section 'Use your own phantom'."
