@@ -220,7 +220,7 @@ class PreprocessedVolume:
         if not meta_path.exists():
             raise FileNotFoundError(f"Metadata file not found: {meta_path}")
 
-        mu_volume = np.load(mu_path)
+        mu_volume = np.load(mu_path, allow_pickle=False)
         metadata = VolumeMetadata.from_dict(
             json.loads(meta_path.read_text(encoding="utf-8"))
         )
