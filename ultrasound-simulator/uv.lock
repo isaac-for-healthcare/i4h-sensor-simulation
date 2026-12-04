@@ -948,6 +948,9 @@ all = [
     { name = "tqdm" },
 ]
 dev = [
+    { name = "flask" },
+    { name = "flask-cors" },
+    { name = "pillow" },
     { name = "pre-commit" },
     { name = "pytest" },
 ]
@@ -957,11 +960,14 @@ requires-dist = [
     { name = "configparser", marker = "extra == 'all'", specifier = ">=7.1.0" },
     { name = "cupy-cuda12x", marker = "extra == 'all'", specifier = ">=13.3.0" },
     { name = "flask", marker = "extra == 'all'", specifier = ">=3.1.0" },
+    { name = "flask", marker = "extra == 'dev'", specifier = ">=3.1.0" },
     { name = "flask-cors", marker = "extra == 'all'", specifier = ">=5.0.0" },
+    { name = "flask-cors", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "imageio", marker = "extra == 'all'", specifier = ">=2.36.1" },
     { name = "matplotlib", marker = "extra == 'all'", specifier = ">=3.9.0" },
     { name = "numpy" },
     { name = "pillow", marker = "extra == 'all'", specifier = ">=11.0.0" },
+    { name = "pillow", marker = "extra == 'dev'", specifier = ">=11.0.0" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3.5.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
     { name = "scipy", marker = "extra == 'all'", specifier = ">=1.14.1" },
