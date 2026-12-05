@@ -76,6 +76,8 @@ def test_server_disables_debugger_even_with_flask_debug_environment(monkeypatch)
     monkeypatch.setitem(sys.modules, "ultrasound_simulator", package)
     monkeypatch.setitem(sys.modules, "ultrasound_simulator.cuda", cuda)
     monkeypatch.setenv("FLASK_DEBUG", "1")
+    # server.py parses its own flags; run it with none instead of pytest's arguments.
+    monkeypatch.setattr(sys, "argv", [str(ROOT / "examples/server.py")])
     serve = MagicMock()
     monkeypatch.setattr("werkzeug.serving.run_simple", serve)
     runpy.run_path(str(ROOT / "examples/server.py"), run_name="__main__")

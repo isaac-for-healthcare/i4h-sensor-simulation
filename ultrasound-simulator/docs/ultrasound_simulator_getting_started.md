@@ -386,6 +386,8 @@ The echo brightness depends on **acoustic impedance contrast**:
 | Bone | 7.80 MRayl | Very bright | Skeletal structures |
 
 > 📖 **Learn More**: For details on acoustic impedance and reflection, see [Technical Guide - Material Properties](ultrasound_simulator_technical_guide.md#41-material-definition-and-properties)
+>
+> To try these materials in the interactive web simulator, run `examples/server.py --phantom examples/configs/phantoms/multi_cube.json`, which places cubes of water, fat, muscle and bone in liver; see [Use your own phantom](../README.md#use-your-own-phantom).
 
 ### Experiment: Try Different Positions
 
@@ -1118,7 +1120,7 @@ For more complex simulations and advanced usage, see these example files:
 **Mesh-based Phantoms**:
 
 - `examples/liver_sweep.py` - Displays relative positioning and movement over mesh assets
-- `examples/server.py` - Interactive web-based ultrasound simulator with multiple organ meshes
+- `examples/server.py` - Interactive web-based ultrasound simulator with multiple organ meshes. `--phantom` and `--probes` load other scenes and probes from JSON; `--phantom examples/configs/phantoms/multi_cube.json` serves cubes of different materials with no mesh download (see [Use your own phantom](../README.md#use-your-own-phantom))
 
 These examples show more sophisticated techniques including probe movement, multiple organ systems, and interactive interfaces.
 
