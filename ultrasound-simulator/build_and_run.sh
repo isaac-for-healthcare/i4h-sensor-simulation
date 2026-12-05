@@ -22,10 +22,11 @@ EXAMPLE="${1:-examples/server.py}"
 PORT="${2:-8000}"
 EXAMPLE_ARGS=("${@:3}")
 
-if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
-  echo "build_and_run.sh: the second argument must be the host port (1-65535), got '$PORT'" >&2
-  exit 1
+if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || ((10#$PORT < 1 || 10#$PORT > 65535)); then
+  echo "Port must be an integer between 1 and 65535." >&2
+  exit 2
 fi
+PORT="$((10#$PORT))"
 
 # The container side of the port mapping is fixed at 8000, so the example must keep its
 # default host and port.
@@ -93,7 +94,7 @@ echo ""
 docker run --rm -it \
   --gpus all \
   -e NVIDIA_DRIVER_CAPABILITIES=all \
-  -p $PORT:8000 \
+  -p "${PORT}:8000" \
   --name ultrasound_simulator-server \
   ultrasound_simulator:latest \
-  python $EXAMPLE "${EXAMPLE_ARGS[@]}"
+  python -- "$EXAMPLE" "${EXAMPLE_ARGS[@]}"

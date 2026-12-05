@@ -40,7 +40,7 @@ WORKDIR /downloads
 
 # Create venv and install i4h-asset-catalog with Isaac Sim (only in this stage)
 RUN python3.11 -m venv /downloads/.venv && \
-    /downloads/.venv/bin/pip install git+https://github.com/isaac-for-healthcare/i4h-asset-catalog.git
+    /downloads/.venv/bin/pip install git+https://github.com/isaac-for-healthcare/i4h-asset-catalog.git@b83588870bbb2c290e9cf766763b640a7a0839e8
 
 # Download mesh data using the venv (auto-accept EULA)
 RUN echo "Yes" | /downloads/.venv/bin/i4h-asset-retrieve --download-dir assets --sub-path Props/ABDPhantom/Organs --version 0.2.0
