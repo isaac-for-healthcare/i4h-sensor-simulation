@@ -289,16 +289,17 @@
     <script>
         let pose = [0, 0, 0, 0, 0, 0];  // Default pose, will be overridden by server values
         let currentProbeType = "curvilinear";  // Default probe type
+        let currentProbeClass = "CurvilinearProbe";  // Its class, which picks the description
         const stepSize = 2;  // Reduced from 0.5 to 0.2 for finer movement control
         const rotationStep = 0.05;  // Reduced from 0.1 to 0.05 for finer rotation control
         let isUpdating = false;  // Lock for preventing simultaneous requests
         let initialPoseFetched = false;  // Flag to track if we've successfully fetched the initial pose
 
-        // Probe information for display
+        // Probe descriptions by probe class; probe names come from the server's probe config
         const probeInfo = {
-            "curvilinear": "Uses a curved transducer array to generate a sector-shaped field of view with a wide view at depth.",
-            "linear": "Features a straight row of elements to create a rectangular field of view, ideal for superficial structures.",
-            "phased": "Has elements arranged in a straight line but steers beams electronically to create a sector image from a small footprint."
+            "CurvilinearProbe": "Uses a curved transducer array to generate a sector-shaped field of view with a wide view at depth.",
+            "LinearArrayProbe": "Features a straight row of elements to create a rectangular field of view, ideal for superficial structures.",
+            "PhasedArrayProbe": "Has elements arranged in a straight line but steers beams electronically to create a sector image from a small footprint."
         };
 
         // Helper functions for coordinate transformations
@@ -335,9 +336,12 @@
             document.getElementById('rotY').value = (pose[4] * 180 / Math.PI).toFixed(1);
             document.getElementById('rotZ').value = (pose[5] * 180 / Math.PI).toFixed(1);
 
-            // Update probe info text
-            document.getElementById('probeInfo').innerHTML =
-                `<p><strong>${currentProbeType.charAt(0).toUpperCase() + currentProbeType.slice(1)} Probe:</strong> ${probeInfo[currentProbeType]}</p>`;
+            // Update probe info text. The name comes from the probe config, so it is set as text.
+            const name = document.createElement('strong');
+            name.textContent = `${currentProbeType.charAt(0).toUpperCase() + currentProbeType.slice(1)} Probe:`;
+            const info = document.createElement('p');
+            info.append(name, ` ${probeInfo[currentProbeClass] ?? ''}`);
+            document.getElementById('probeInfo').replaceChildren(info);
         }
 
         async function updateSimulation(newPoseDelta) {
@@ -390,6 +394,7 @@
 
                 const data = await response.json();
                 currentProbeType = data.probe_type;
+                currentProbeClass = data.probe_class;
 
                 // Get the updated pose for the new probe
                 const poseResponse = await fetch('/get_initial_pose');
@@ -603,6 +608,7 @@
                     const data = await response.json();
                     pose = data.pose;
                     currentProbeType = data.probe_type;
+                    currentProbeClass = data.probe_class;
                     initialPoseFetched = true;
                     console.log("Received initial pose:", pose);
                     console.log("Current probe type:", currentProbeType);

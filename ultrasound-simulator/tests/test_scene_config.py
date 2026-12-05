@@ -25,8 +25,11 @@ import io
 import itertools
 import json
 import os
+import re
+import runpy
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import numpy as np
 import pytest
@@ -111,6 +114,7 @@ class FakeRs:
     def __init__(self):
         self.meshes = []
         self.worlds = []
+        self.probes = []
         rs = self
 
         class World:
@@ -133,6 +137,7 @@ class FakeRs:
                 unknown = set(kwargs) - allowed_kwargs[name]
                 if unknown:
                     raise TypeError(f"__init__(): incompatible constructor arguments: {sorted(unknown)}")
+                rs.probes.append(name)
                 return (name, pose, kwargs)
 
             return make
@@ -425,6 +430,63 @@ def test_build_probes_rejects_an_empty_probe_config(tmp_path):
         scene_config.build_probes(load(path), multi_cube(), FakeRs())
 
 
+def test_validate_probes_accepts_the_shipped_probes():
+    scene_config.validate_probes(load(PROBES_JSON))
+
+
+@pytest.mark.parametrize(
+    ("probe", "key", "value"),
+    [
+        ("curvilinear", "frequency", 0),
+        ("linear", "frequency", -7.5),
+        ("phased", "frequency", float("nan")),
+        ("curvilinear", "radius", float("inf")),
+        ("curvilinear", "sector_angle", 0.0),
+        ("phased", "sector_angle", -90.0),
+        ("linear", "width", 0.0),
+        ("phased", "width", float("-inf")),
+        ("curvilinear", "elevational_height", 0),
+        ("linear", "f_num", 0.0),
+        ("phased", "speed_of_sound", 0),
+        ("curvilinear", "pulse_duration", -2.0),
+        ("linear", "frequency", "7.5"),
+        ("phased", "frequency", None),
+        ("curvilinear", "frequency", True),
+    ],
+)
+def test_validate_probes_rejects_acoustic_values_that_are_not_finite_and_positive(probe, key, value):
+    probe_cfg = load(PROBES_JSON)
+    probe_cfg[probe]["kwargs"][key] = value
+    with pytest.raises(ValueError, match=rf"probe '{probe}': '{key}' must be a finite number > 0, got "):
+        scene_config.validate_probes(probe_cfg)
+
+
+@pytest.mark.parametrize("value", [0, -1, 2.0, 256.5, True, "256", None])
+@pytest.mark.parametrize("key", ["num_elements_x", "num_el_samples"])
+def test_validate_probes_rejects_counts_that_are_not_positive_integers(key, value):
+    probe_cfg = load(PROBES_JSON)
+    probe_cfg["linear"]["kwargs"][key] = value
+    with pytest.raises(ValueError, match=rf"probe 'linear': '{key}' must be a positive integer, got "):
+        scene_config.validate_probes(probe_cfg)
+
+
+def test_validate_probes_rejects_non_finite_json_literals(tmp_path):
+    # json.load accepts NaN and Infinity, which are not standard JSON.
+    path = tmp_path / "probes.json"
+    path.write_text('{"wide": {"class": "LinearArrayProbe", "kwargs": {"width": Infinity}}}')
+    with pytest.raises(ValueError, match="probe 'wide': 'width' must be a finite number > 0, got inf"):
+        scene_config.validate_probes(load(path))
+
+
+def test_build_probes_validates_every_probe_before_constructing_any():
+    rs = FakeRs()
+    probe_cfg = load(PROBES_JSON)
+    probe_cfg["phased"]["kwargs"]["frequency"] = 0
+    with pytest.raises(ValueError, match="probe 'phased': 'frequency' must be a finite number > 0"):
+        scene_config.build_probes(probe_cfg, multi_cube(), rs)
+    assert rs.probes == []
+
+
 # --------------------------------------------------------------------------------------
 # Mesh paths
 # --------------------------------------------------------------------------------------
@@ -468,6 +530,80 @@ def test_an_absolute_mesh_file_is_used_unchanged(tmp_path):
     rs = FakeRs()
     scene_config.build_world(cfg, FakeMaterials(), rs, "mesh")
     assert rs.meshes[0][0] == "/abs/Organ.obj"
+
+
+# --------------------------------------------------------------------------------------
+# Server routes and page, on the CPU
+# --------------------------------------------------------------------------------------
+
+
+class FakeProbe:
+    def __init__(self, pose, **kwargs):
+        self.pose = pose
+        self.kwargs = kwargs
+
+    def get_pose(self):
+        return self.pose
+
+    def set_pose(self, pose):
+        self.pose = pose
+
+
+@pytest.fixture
+def cpu_create_app(monkeypatch):
+    """Return examples/server.py's create_app, run against a stand-in CUDA module."""
+    pytest.importorskip("flask")
+    pytest.importorskip("flask_cors")
+    pytest.importorskip("PIL")
+    cuda = ModuleType("ultrasound_simulator.cuda")
+    fake = FakeRs()
+    cuda.Pose, cuda.World, cuda.Mesh = fake.Pose, fake.World, fake.Mesh
+    cuda.Materials = FakeMaterials
+    cuda.RaytracingUltrasoundSimulator = lambda world, materials: object()
+    cuda.SimParams = type("SimParams", (), {})
+    for cls in scene_config.PROBE_CLASSES:
+        setattr(cuda, cls, type(cls, (FakeProbe,), {}))
+    package = ModuleType("ultrasound_simulator")
+    package.__path__ = []
+    package.cuda = cuda
+    monkeypatch.setitem(sys.modules, "ultrasound_simulator", package)
+    monkeypatch.setitem(sys.modules, "ultrasound_simulator.cuda", cuda)
+    return runpy.run_path(str(EXAMPLES_DIR / "server.py"), run_name="server_on_cpu")["create_app"]
+
+
+def test_server_sends_each_probe_class_with_its_name(cpu_create_app):
+    probe_cfg = {
+        "abdominal": {"class": "CurvilinearProbe", "kwargs": {"frequency": 3.5}},
+        "linear": {"class": "PhasedArrayProbe"},
+    }
+    client = cpu_create_app(load(MULTI_CUBE_JSON), probe_cfg).test_client()
+
+    assert client.get("/get_probe_types").get_json() == ["abdominal", "linear"]
+    pose = client.get("/get_initial_pose").get_json()
+    assert (pose["probe_type"], pose["probe_class"]) == ("abdominal", "CurvilinearProbe")
+
+    response = client.post("/set_probe_type", json={"probe_type": "linear"})
+    assert response.get_json() == {"status": "success", "probe_type": "linear", "probe_class": "PhasedArrayProbe"}
+    pose = client.get("/get_initial_pose").get_json()
+    assert (pose["probe_type"], pose["probe_class"]) == ("linear", "PhasedArrayProbe")
+
+
+def test_server_rejects_a_bad_probe_value_before_building_the_scene(cpu_create_app, monkeypatch):
+    built = []
+    monkeypatch.setattr(scene_config, "build_world", lambda *args: built.append(args))
+    probe_cfg = load(PROBES_JSON)
+    probe_cfg["curvilinear"]["kwargs"]["num_el_samples"] = 0
+    with pytest.raises(ValueError, match="probe 'curvilinear': 'num_el_samples' must be a positive integer"):
+        cpu_create_app(load(MULTI_CUBE_JSON), probe_cfg)
+    assert built == []
+
+
+def test_page_describes_every_probe_class_and_picks_the_description_by_class():
+    page = (EXAMPLES_DIR / "templates" / "index.html").read_text(encoding="utf-8")
+    descriptions = re.search(r"const probeInfo = \{(.*?)\};", page, re.S).group(1)
+    assert re.findall(r'"(\w+)":', descriptions) == list(scene_config.PROBE_CLASSES)
+    assert "probeInfo[currentProbeClass]" in page
+    assert "probeInfo[currentProbeType]" not in page
 
 
 # --------------------------------------------------------------------------------------
@@ -561,11 +697,12 @@ def test_server_routes_answer_as_before(server):
     assert client.get("/get_probe_types").get_json() == ["curvilinear", "linear", "phased"]
     pose = client.get("/get_initial_pose").get_json()
     assert pose["probe_type"] == "curvilinear"
+    assert pose["probe_class"] == "CurvilinearProbe"
     assert pose["pose"][:3] == [0.0, 0.0, 0.0]
 
     response = client.post("/set_probe_type", json={"probe_type": "linear"})
     assert response.status_code == 200
-    assert response.get_json() == {"status": "success", "probe_type": "linear"}
+    assert response.get_json() == {"status": "success", "probe_type": "linear", "probe_class": "LinearArrayProbe"}
     assert client.get("/get_initial_pose").get_json()["probe_type"] == "linear"
     response = client.post("/set_probe_type", json={"probe_type": "bogus"})
     assert response.status_code == 400

@@ -80,7 +80,8 @@ The config format belongs to this example and may change:
 - `initial_pose` is the probe position in mm and its rotation in degrees.
 - In the probe file, each key names a probe; the first is active at start-up. Each entry has a
   `class` (`CurvilinearProbe`, `LinearArrayProbe` or `PhasedArrayProbe`) and the `kwargs`
-  passed to it.
+  passed to it. `num_elements_x` and `num_el_samples` must be positive integers and the other
+  values finite numbers above 0. The page describes each probe by its class, so any key works.
 
 Objects may sit inside one outer object, but the simulator tracks only one level of nesting: a
 ray that crosses an inner object and then leaves the outer one continues in the inner object's

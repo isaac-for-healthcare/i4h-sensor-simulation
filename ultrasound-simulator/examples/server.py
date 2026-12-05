@@ -55,6 +55,12 @@ def create_app(phantom_cfg, probe_cfg, mesh_dir=None):
     if mesh_dir is None:
         mesh_dir = os.environ.get("ULTRASOUND_MESH_DIR", "mesh")
 
+    # Check both configs before loading any mesh, so a probe typo fails at once
+    scene_config.validate_phantom(phantom_cfg)
+    scene_config.validate_probes(probe_cfg)
+    # The page picks each probe's description by class; names are free-form
+    probe_classes = {key: entry["class"] for key, entry in scene_config.probe_items(probe_cfg)}
+
     # Create materials and world
     materials = rs.Materials()
     world = scene_config.build_world(phantom_cfg, materials, rs, mesh_dir)
@@ -99,7 +105,11 @@ def create_app(phantom_cfg, probe_cfg, mesh_dir=None):
         probe_type = request.json["probe_type"]
         if probe_type in probes:
             state["active_probe"] = probe_type
-            return {"status": "success", "probe_type": state["active_probe"]}
+            return {
+                "status": "success",
+                "probe_type": state["active_probe"],
+                "probe_class": probe_classes[state["active_probe"]],
+            }
         else:
             return {"status": "error", "message": f"Unknown probe type: {probe_type}"}, 400
 
@@ -108,7 +118,11 @@ def create_app(phantom_cfg, probe_cfg, mesh_dir=None):
         current_pose = probes[state["active_probe"]].get_pose()
         # Convert the pose to a list for JSON serialization
         pose_list = current_pose.position.tolist() + current_pose.rotation.tolist()
-        return {"pose": pose_list, "probe_type": state["active_probe"]}
+        return {
+            "pose": pose_list,
+            "probe_type": state["active_probe"],
+            "probe_class": probe_classes[state["active_probe"]],
+        }
 
     @app.route("/get_sim_params", methods=["GET"])
     def get_sim_params():

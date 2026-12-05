@@ -33,6 +33,20 @@ import numpy as np
 
 BUILTIN_MATERIALS = ("water", "blood", "fat", "liver", "muscle", "bone")
 PROBE_CLASSES = ("CurvilinearProbe", "LinearArrayProbe", "PhasedArrayProbe")
+# The native probe constructors store these keyword arguments unchecked; a frequency of 0,
+# for example, divides by zero in get_wave_length() and reaches create_gaussian_psf as a
+# filter size. Counts must be positive integers, every other value a finite number > 0.
+PROBE_COUNT_KWARGS = ("num_elements_x", "num_el_samples")
+PROBE_POSITIVE_KWARGS = (
+    "sector_angle",
+    "radius",
+    "width",
+    "frequency",
+    "elevational_height",
+    "f_num",
+    "speed_of_sound",
+    "pulse_duration",
+)
 OBJECT_TYPES = ("mesh", "box")
 REQUIRED_OBJECT_KEYS = {"mesh": ("file", "material"), "box": ("center", "size", "material")}
 DEFAULT_SIM_PARAMS = dict(
@@ -227,12 +241,18 @@ def initial_pose(cfg, rs):
     )
 
 
-def build_probes(probe_cfg, phantom_cfg, rs):
-    """Return ``{name: probe}`` in file order, each probe at its own initial pose."""
+def validate_probes(probe_cfg):
+    """Check a probe config on the CPU, before any probe is constructed.
+
+    Keyword arguments outside ``PROBE_COUNT_KWARGS`` and ``PROBE_POSITIVE_KWARGS`` are left
+    to the constructor, which rejects names it does not take.
+
+    Raises:
+        ValueError: naming the probe and key of the first problem found.
+    """
     items = probe_items(probe_cfg)
     if not items:
         raise ValueError("probe config defines no probes")
-    probes = {}
     for key, entry in items:
         if not isinstance(entry, dict) or "class" not in entry:
             raise ValueError(f"probe {key!r}: missing key 'class'")
@@ -245,6 +265,30 @@ def build_probes(probe_cfg, phantom_cfg, rs):
         kwargs = entry.get("kwargs", {})
         if not isinstance(kwargs, dict):
             raise ValueError(f"probe {key!r}: 'kwargs' must be an object")
+        for name, value in kwargs.items():
+            is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if name in PROBE_COUNT_KWARGS:
+                if not (is_number and isinstance(value, int) and value > 0):
+                    raise ValueError(
+                        f"probe {key!r}: {name!r} must be a positive integer, got {value!r}"
+                    )
+            elif name in PROBE_POSITIVE_KWARGS:
+                if not (is_number and math.isfinite(value) and value > 0):
+                    raise ValueError(
+                        f"probe {key!r}: {name!r} must be a finite number > 0, got {value!r}"
+                    )
+
+
+def build_probes(probe_cfg, phantom_cfg, rs):
+    """Validate a probe config and return ``{name: probe}`` in file order.
+
+    Each probe sits at its own copy of the phantom's initial pose.
+    """
+    validate_probes(probe_cfg)
+    probes = {}
+    for key, entry in probe_items(probe_cfg):
+        cls = entry["class"]
+        kwargs = entry.get("kwargs", {})
         try:
             probes[key] = getattr(rs, cls)(initial_pose(phantom_cfg, rs), **kwargs)
         except TypeError as err:
