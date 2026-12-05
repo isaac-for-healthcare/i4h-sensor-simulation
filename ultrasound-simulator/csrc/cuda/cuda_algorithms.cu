@@ -145,7 +145,10 @@ static __global__ void log_compression_kernel(float* __restrict__ buffer, uint2 
 
   const uint32_t offset = index.y * size.x + index.x;
 
-  const float normalization = max(*quantile, minimum);
+  // A frame without echo (for example when the contact check ends every path) has a quantile at or
+  // below `minimum`. Normalizing by `minimum` would put every pixel at 0 dB (white), so keep the
+  // signal unscaled to leave such a frame at the dB floor (black).
+  const float normalization = (*quantile > minimum) ? *quantile : 1.f;
   buffer[offset] = log10f(max(buffer[offset], minimum) / normalization) * mutliplicator;
 }
 

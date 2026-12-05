@@ -17,7 +17,7 @@
 ARG CUDA_MAJOR=13
 
 # ============================================================================
-# Stage 1: Download datasets using i4h-asset-catalog (requires Isaac Sim)
+# Stage 1: Download the organ meshes with i4h-digital-twin's sim-ready-assets downloader
 # Using Ubuntu 22.04 which has Python 3.11 available
 # ============================================================================
 FROM ubuntu:22.04 AS dataset-downloader
@@ -38,15 +38,17 @@ RUN apt-get update && \
 # Create working directory for downloads
 WORKDIR /downloads
 
-# Create venv and install i4h-asset-catalog with Isaac Sim (only in this stage)
+# Create venv and install the asset downloader, pinned to the commit of the v0.9.0 tag
+# (only in this stage)
 RUN python3.11 -m venv /downloads/.venv && \
-    /downloads/.venv/bin/pip install git+https://github.com/isaac-for-healthcare/i4h-asset-catalog.git@b83588870bbb2c290e9cf766763b640a7a0839e8
+    /downloads/.venv/bin/pip install \
+        "git+https://github.com/isaac-for-healthcare/i4h-digital-twin.git@6b6470cff156ba15b573ae1b4b44c3a77654b8b3#subdirectory=sim-ready-assets"
 
-# Download mesh data using the venv (auto-accept EULA)
-RUN echo "Yes" | /downloads/.venv/bin/i4h-asset-retrieve --download-dir assets --sub-path Props/ABDPhantom/Organs --version 0.2.0
+# Download mesh data using the venv
+RUN /downloads/.venv/bin/i4h-asset-retrieve --download-dir assets --sub-path Props/ABDPhantom/Organs --version v0.9.0
 
-# Create the mesh symlink
-RUN ln -s assets/8c0bf782eab2f44f1cc82da60eb10f6be8f941406d291b7fbfbdb53c05b3d149/Props/ABDPhantom/Organs mesh
+# Create the mesh symlink (7cf86a1 is the asset hash of catalog version v0.9.0)
+RUN ln -s assets/7cf86a1/Props/ABDPhantom/Organs mesh
 
 # ============================================================================
 # Stage 2: Final runtime image (no Isaac Sim dependency)
