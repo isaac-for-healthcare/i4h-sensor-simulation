@@ -38,10 +38,11 @@ RUN apt-get update && \
 # Create working directory for downloads
 WORKDIR /downloads
 
-# Create venv and install the asset downloader, pinned to the v0.9.0 tag (only in this stage)
+# Create venv and install the asset downloader, pinned to the commit of the v0.9.0 tag
+# (only in this stage)
 RUN python3.11 -m venv /downloads/.venv && \
     /downloads/.venv/bin/pip install \
-        "git+https://github.com/isaac-for-healthcare/i4h-digital-twin.git@v0.9.0#subdirectory=sim-ready-assets"
+        "git+https://github.com/isaac-for-healthcare/i4h-digital-twin.git@6b6470cff156ba15b573ae1b4b44c3a77654b8b3#subdirectory=sim-ready-assets"
 
 # Download mesh data using the venv
 RUN /downloads/.venv/bin/i4h-asset-retrieve --download-dir assets --sub-path Props/ABDPhantom/Organs --version v0.9.0
