@@ -88,6 +88,8 @@
 
    # Web interface (open http://localhost:8000 afterward)
    uv run examples/server.py
+   # The same server on a phantom of cubes that needs no mesh download
+   uv run examples/server.py --phantom examples/configs/phantoms/multi_cube.json
    ```
 
    **Using conda**
@@ -98,6 +100,8 @@
 
    # Web interface
    python examples/server.py
+   # The same server on a phantom of cubes that needs no mesh download
+   python examples/server.py --phantom examples/configs/phantoms/multi_cube.json
    ```
 
    **C++ example**
