@@ -42,8 +42,8 @@ Check your driver with `nvidia-smi --query-gpu=driver_version,compute_cap --form
 ## 2 · Download mesh data (done once)
 
 The image built in step 1 already contains the organ meshes (`Props/ABDPhantom/Organs`,
-asset catalog version 0.2.0, ~527 MB). Step 3 mounts this directory over the container's
-working directory, so copy them into it once:
+asset catalog version v0.9.0 from i4h-digital-twin's sim-ready-assets, ~527 MB). Step 3
+mounts this directory over the container's working directory, so copy them into it once:
 
 ```bash
 cd ultrasound-simulator # ensure you are in the sensor directory
