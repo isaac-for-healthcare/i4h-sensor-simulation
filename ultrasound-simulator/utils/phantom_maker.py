@@ -212,6 +212,11 @@ def generate_sphere_in_oval_phantom(
     Generate a 3D phantom with a sphere inside an oval (ellipsoid).
     Creates separate OBJ files for the sphere and oval, plus a combined file.
 
+    The combined file holds two objects and is for viewing only: the simulator's
+    Mesh loads one object per file, with one material, and rejects it. To simulate
+    the phantom, load sphere.obj and oval.obj as two Mesh objects, each with its
+    own material.
+
     Args:
         output_dir: directory to store output files (will be created if it doesn't exist)
         oval_center: (x, y, z) center of oval
@@ -288,6 +293,8 @@ def generate_sphere_in_oval_phantom(
     with open(combined_filename, 'w') as f:
         # Write header
         f.write("# Sphere in Oval Phantom (Combined)\n")
+        f.write("# For viewing only: the ultrasound simulator loads one object per Mesh file.\n")
+        f.write("# To simulate this phantom, load sphere.obj and oval.obj as two Meshes.\n")
         f.write(f"# Oval size: {oval_size[0]}x{oval_size[1]}x{oval_size[2]}mm\n")
         f.write(f"# Sphere radius: {sphere_radius}mm\n")
         f.write(f"# Sphere offset: {sphere_offset}\n\n")
@@ -364,7 +371,9 @@ def main():
         print(f"Generated files in directory '{args.output}':")
         print(f"  Sphere mesh: {os.path.basename(sphere_file)}")
         print(f"  Oval mesh: {os.path.basename(oval_file)}")
-        print(f"  Combined mesh: {os.path.basename(combined_file)}")
+        print(f"  Combined mesh: {os.path.basename(combined_file)} (for viewing only, not for the simulator)")
+        print("To simulate the phantom, load the sphere and oval meshes as two Mesh objects,")
+        print("each with its own material: the simulator's Mesh loads one object per file.")
 
 if __name__ == "__main__":
     main()

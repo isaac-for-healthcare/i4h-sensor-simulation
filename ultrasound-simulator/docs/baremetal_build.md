@@ -59,13 +59,13 @@
    # Run from ultrasound-simulator/ (where step 1 leaves you).
    # Download mesh data (~527MB). Option A (uv): uvx runs the downloader in its own
    # environment, so it needs no pip and adds nothing to the simulator's .venv
-   uvx --from git+https://github.com/isaac-for-healthcare/i4h-asset-catalog.git \
-     i4h-asset-retrieve --download-dir assets --sub-path Props/ABDPhantom/Organs --version 0.2.0
+   uvx --from "git+https://github.com/isaac-for-healthcare/i4h-digital-twin.git@v0.9.0#subdirectory=sim-ready-assets" \
+     i4h-asset-retrieve --download-dir assets --sub-path Props/ABDPhantom/Organs --version v0.9.0
    # Option B (conda), instead of the uvx line:
-   #   pip install git+https://github.com/isaac-for-healthcare/i4h-asset-catalog.git
-   #   i4h-asset-retrieve --download-dir assets --sub-path Props/ABDPhantom/Organs --version 0.2.0
-   # Note: The hash below is specific to version 0.2.0
-   ln -s assets/8c0bf782eab2f44f1cc82da60eb10f6be8f941406d291b7fbfbdb53c05b3d149/Props/ABDPhantom/Organs mesh
+   #   pip install "git+https://github.com/isaac-for-healthcare/i4h-digital-twin.git@v0.9.0#subdirectory=sim-ready-assets"
+   #   i4h-asset-retrieve --download-dir assets --sub-path Props/ABDPhantom/Organs --version v0.9.0
+   # Note: 7cf86a1 below is the asset hash of catalog version v0.9.0
+   ln -s assets/7cf86a1/Props/ABDPhantom/Organs mesh
    ```
 
    > **Troubleshooting Build Issues:**
@@ -88,6 +88,8 @@
 
    # Web interface (open http://localhost:8000 afterward)
    uv run examples/server.py
+   # The same server on a phantom of cubes that needs no mesh download
+   uv run examples/server.py --phantom examples/configs/phantoms/multi_cube.json
    ```
 
    **Using conda**
@@ -98,6 +100,8 @@
 
    # Web interface
    python examples/server.py
+   # The same server on a phantom of cubes that needs no mesh download
+   python examples/server.py --phantom examples/configs/phantoms/multi_cube.json
    ```
 
    **C++ example**

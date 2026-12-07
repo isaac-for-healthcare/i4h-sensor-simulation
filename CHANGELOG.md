@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- The ultrasound web example `examples/server.py` now reads its phantom and probes from JSON
+  files: `--phantom` (objects as OBJ meshes or boxes, built-in materials, initial pose) and
+  `--probes` default to `examples/configs/phantoms/abdomen.json` and
+  `examples/configs/probes.json`, which serve the same abdomen scene as before; `--host` and
+  `--port` set the address. `examples/configs/phantoms/multi_cube.json` is a liver cube holding
+  water, fat, muscle and bone cubes that needs no mesh download, and `build_and_run.sh` passes
+  arguments after the port to the example, e.g.
+  `./build_and_run.sh examples/server.py 8000 --phantom examples/configs/phantoms/multi_cube.json`.
+  See "Use your own phantom" in the ultrasound README
 - Added `SlangDiffDRRRenderer.render_batch`, which renders one DRR per pose in a single
   dispatch. `as_torch=True` on the CUDA device returns a `torch.Tensor` read on the GPU,
   with no host copy. Added `SlangDiffDRRConfig.hardware_sampling` (off by default) for

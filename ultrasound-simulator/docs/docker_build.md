@@ -42,8 +42,8 @@ Check your driver with `nvidia-smi --query-gpu=driver_version,compute_cap --form
 ## 2 · Download mesh data (done once)
 
 The image built in step 1 already contains the organ meshes (`Props/ABDPhantom/Organs`,
-asset catalog version 0.2.0, ~527 MB). Step 3 mounts this directory over the container's
-working directory, so copy them into it once:
+asset catalog version v0.9.0 from i4h-digital-twin's sim-ready-assets, ~527 MB). Step 3
+mounts this directory over the container's working directory, so copy them into it once:
 
 ```bash
 cd ultrasound-simulator # ensure you are in the sensor directory
@@ -109,6 +109,8 @@ commands also use the container's build directory.
 python examples/sphere_sweep.py         # head-less benchmark
 # OR
 python examples/server.py               # web-GUI on port 8000
+# OR, on a phantom of cubes that needs no mesh download
+python examples/server.py --phantom examples/configs/phantoms/multi_cube.json
 ```
 
 Now open your browser **on the host** at:
