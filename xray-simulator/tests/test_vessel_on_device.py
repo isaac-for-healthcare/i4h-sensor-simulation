@@ -125,6 +125,40 @@ def test_a_device_displacement_composes_and_renders_like_a_host_one(device) -> N
     np.testing.assert_allclose(image.cpu().numpy(), expected, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("as_torch", [False, True])
+@pytest.mark.parametrize("empty_edges", [False, True])
+def test_readback_waits_for_a_non_default_torch_stream(as_torch, empty_edges) -> None:
+    attenuation = VesselAttenuation(device="cuda:0")
+    state = VesselState(torch.as_tensor(_POINTS, device="cuda:0"), _EDGES, _RADII, _MU)
+    baseline = attenuation.line_integral(state, _rays())
+    assert baseline.max() > 1.0
+    updated = VesselState(
+        state.points_mm,
+        np.empty((0, 2), dtype=np.int32) if empty_edges else _EDGES,
+        state.radii_mm,
+        state.mu_per_mm * 3.0,
+    )
+    expected = np.zeros_like(baseline) if empty_edges else baseline * 3.0
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    try:
+        with torch.cuda.stream(stream):
+            # Keep the new frame pending long enough to expose a read of the reused buffer
+            # on another stream. The buffer still holds the previous non-empty frame.
+            torch.cuda._sleep(300_000_000)
+            guard = _no_host_reads("cuda:0") if as_torch else contextlib.nullcontext()
+            with guard:
+                image = attenuation.line_integral(updated, _rays(), as_torch=as_torch)
+            if as_torch:
+                image = image.cpu().numpy()
+    finally:
+        stream.synchronize()
+
+    np.testing.assert_allclose(image, expected, rtol=1e-5, atol=1e-4)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_zero_device_displacement_renders_the_rest_state(device) -> None:
     vessel = _compositor(device)

@@ -470,7 +470,9 @@ class VesselAttenuation:
                     inputs=[*warp_rays(rays), *gathered, buffer],
                     device=self._device,
                 )
-        return read_out(buffer, as_torch=as_torch)
+            # NumPy readback switches to the CUDA null stream and waits for Warp's
+            # current stream. Keep the producing Torch stream current until then.
+            return read_out(buffer, as_torch=as_torch)
 
     def _device_buffer(self, name: str, shape: tuple[int, ...], dtype: object) -> wp.array:
         """A device scratch array reused across frames, reallocated only when its shape changes."""
