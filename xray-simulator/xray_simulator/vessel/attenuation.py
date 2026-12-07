@@ -239,6 +239,117 @@ def _accumulate_vessel_line_integral(
     line_integral[env, row, column] = total
 
 
+@wp.func
+def _edge_unit(points: wp.array2d(dtype=wp.vec3), edges: wp.array(dtype=wp.vec2i), env: int, edge: int) -> wp.vec3:
+    """The edge's unit axis in ``env``, zero for a collapsed edge, as :func:`_segment_arrays` has it."""
+    if edge < 0:
+        return wp.vec3(0.0, 0.0, 0.0)
+    axis = points[env, edges[edge][1]] - points[env, edges[edge][0]]
+    length = wp.length(axis)
+    if length > _MIN_SEGMENT_MM:
+        return axis / length
+    return wp.vec3(0.0, 0.0, 0.0)
+
+
+@wp.kernel
+def _joint_normals_kernel(
+    points: wp.array2d(dtype=wp.vec3),
+    edges: wp.array(dtype=wp.vec2i),
+    incident_start: wp.array(dtype=int),
+    incident_edges: wp.array(dtype=int),
+    reference_edge: wp.array(dtype=int),
+    normals: wp.array2d(dtype=wp.vec3),
+) -> None:
+    """:func:`_joint_normals` per node: the edges meeting there, aligned to one of them, averaged."""
+    env, node = wp.tid()
+    reference = _edge_unit(points, edges, env, reference_edge[node])
+    total = wp.vec3(0.0, 0.0, 0.0)
+    for slot in range(incident_start[node], incident_start[node + 1]):
+        unit = _edge_unit(points, edges, env, incident_edges[slot])
+        if wp.dot(unit, reference) < 0.0:
+            unit = -unit
+        total += unit
+    length = wp.length(total)
+    if length <= 1.0e-6:
+        normals[env, node] = reference
+    else:
+        normals[env, node] = total / length
+
+
+@wp.kernel
+def _gather_segments(
+    points: wp.array2d(dtype=wp.vec3),
+    edges: wp.array(dtype=wp.vec2i),
+    radii: wp.array2d(dtype=float),
+    mu: wp.array2d(dtype=float),
+    normals: wp.array2d(dtype=wp.vec3),
+    starts: wp.array2d(dtype=wp.vec3),
+    ends: wp.array2d(dtype=wp.vec3),
+    radius_start: wp.array2d(dtype=float),
+    radius_end: wp.array2d(dtype=float),
+    normal_start: wp.array2d(dtype=wp.vec3),
+    normal_end: wp.array2d(dtype=wp.vec3),
+    mu_start: wp.array2d(dtype=float),
+    mu_end: wp.array2d(dtype=float),
+) -> None:
+    """:func:`_segment_arrays` on the device, keeping every segment.
+
+    The host path drops a segment collapsed in every environment; here it stays, and
+    :func:`_frustum_chord` gives it a zero chord, which is the same image without reading the
+    geometry back to decide.
+    """
+    env, segment = wp.tid()
+    left = edges[segment][0]
+    right = edges[segment][1]
+    starts[env, segment] = points[env, left]
+    ends[env, segment] = points[env, right]
+    radius_start[env, segment] = radii[env, left]
+    radius_end[env, segment] = radii[env, right]
+    normal_start[env, segment] = normals[env, left]
+    normal_end[env, segment] = normals[env, right]
+    mu_start[env, segment] = mu[env, left]
+    mu_end[env, segment] = mu[env, right]
+
+
+@dataclass(frozen=True, slots=True)
+class _Topology:
+    """A tree's edges and, per node, the edges meeting there: fixed, so built once and kept on the device."""
+
+    edges_host: np.ndarray
+    nodes: int
+    edges: wp.array
+    incident_start: wp.array
+    incident_edges: wp.array
+    reference_edge: wp.array
+
+    @classmethod
+    def build(cls, edges: np.ndarray, nodes: int, device: Any) -> _Topology:
+        segments = np.arange(len(edges), dtype=np.int32)
+        # The reference edge is the one numpy's repeated-index assignment in _joint_normals lands
+        # on, so the sign every incident edge is aligned to matches the host path.
+        reference = np.full(nodes, -1, dtype=np.int32)
+        reference[edges[:, 0]] = segments
+        reference[edges[:, 1]] = segments
+        # Incident edges in the order _joint_normals accumulates them: every edge at its first
+        # node, then every edge at its second.
+        node_of = np.concatenate([edges[:, 0], edges[:, 1]])
+        edge_of = np.concatenate([segments, segments])
+        order = np.argsort(node_of, kind="stable")
+        start = np.zeros(nodes + 1, dtype=np.int32)
+        np.add.at(start, node_of + 1, 1)
+        return cls(
+            edges_host=edges.copy(),
+            nodes=nodes,
+            edges=wp.array(edges, dtype=wp.vec2i, device=device),
+            incident_start=wp.array(np.cumsum(start, dtype=np.int32), dtype=int, device=device),
+            incident_edges=wp.array(edge_of[order].astype(np.int32), dtype=int, device=device),
+            reference_edge=wp.array(reference, dtype=int, device=device),
+        )
+
+    def matches(self, edges: np.ndarray, nodes: int) -> bool:
+        return nodes == self.nodes and np.array_equal(edges, self.edges_host)
+
+
 class VesselAttenuation:
     """The contrast-filled lumen's contribution to a projection's line integral.
 
@@ -251,6 +362,8 @@ class VesselAttenuation:
         self._device = wp.get_device(device)
         self._line_integral: wp.array | None = None
         self._buffers: dict[str, wp.array] = {}
+        self._device_buffers: dict[str, wp.array] = {}
+        self._topology: _Topology | None = None
 
     def line_integral(self, state: VesselState, rays: DetectorRays, *, as_torch: bool = False) -> Any:
         """Integrate the vessel's attenuation along every detector ray.
@@ -267,6 +380,8 @@ class VesselAttenuation:
             ``(envs, height, width)`` of :math:`\\int \\mu \\, ds`, ready to be added to any other
             attenuator's integral before exponentiating.
         """
+        if state.on_device:
+            return self._line_integral_on_device(state, rays, as_torch=as_torch)
         envs = state.points_mm.shape[0]
         height, width = rays.height, rays.width
         buffer = self._output_buffer(envs=envs, height=height, width=width)
@@ -296,6 +411,74 @@ class VesselAttenuation:
                 device=self._device,
             )
         return read_out(buffer, as_torch=as_torch)
+
+    def _line_integral_on_device(self, state: VesselState, rays: DetectorRays, *, as_torch: bool) -> Any:
+        """:meth:`line_integral` for a state held as torch tensors: nothing is read back to the host.
+
+        The segment arrays the chord kernel takes are gathered on the device from the node
+        positions, so the per-frame state never crosses host memory; only the fixed topology was
+        uploaded, once.
+
+        Raises:
+            ValueError: If the state is on a different device from this integrator.
+        """
+        state_device = wp.device_from_torch(state.points_mm.device)
+        if state_device != self._device:
+            raise ValueError(f"vessel state is on {state_device} but the integrator runs on {self._device}")
+        envs, nodes = state.points_mm.shape[0], state.points_mm.shape[1]
+        segments = len(state.edges)
+        buffer = self._output_buffer(envs=envs, height=rays.height, width=rays.width)
+        with wp.ScopedStream(torch_stream(self._device, True)):
+            buffer.zero_()
+            if segments:
+                if self._topology is None or not self._topology.matches(state.edges, nodes):
+                    self._topology = _Topology.build(state.edges, nodes, self._device)
+                topology = self._topology
+                points = wp.from_torch(state.points_mm, dtype=wp.vec3)
+                normals = self._device_buffer("normals", (envs, nodes), wp.vec3)
+                wp.launch(
+                    _joint_normals_kernel,
+                    dim=(envs, nodes),
+                    inputs=[points, topology.edges, topology.incident_start, topology.incident_edges, topology.reference_edge],
+                    outputs=[normals],
+                    device=self._device,
+                )
+                shape = (envs, segments)
+                gathered = [
+                    self._device_buffer(name, shape, dtype)
+                    for name, dtype in (
+                        ("starts", wp.vec3),
+                        ("ends", wp.vec3),
+                        ("radius_start", float),
+                        ("radius_end", float),
+                        ("normal_start", wp.vec3),
+                        ("normal_end", wp.vec3),
+                        ("mu_start", float),
+                        ("mu_end", float),
+                    )
+                ]
+                wp.launch(
+                    _gather_segments,
+                    dim=shape,
+                    inputs=[points, topology.edges, wp.from_torch(state.radii_mm), wp.from_torch(state.mu_per_mm), normals],
+                    outputs=gathered,
+                    device=self._device,
+                )
+                wp.launch(
+                    _accumulate_vessel_line_integral,
+                    dim=(envs, rays.height, rays.width),
+                    inputs=[*warp_rays(rays), *gathered, buffer],
+                    device=self._device,
+                )
+        return read_out(buffer, as_torch=as_torch)
+
+    def _device_buffer(self, name: str, shape: tuple[int, ...], dtype: object) -> wp.array:
+        """A device scratch array reused across frames, reallocated only when its shape changes."""
+        existing = self._device_buffers.get(name)
+        if existing is None or existing.shape != shape:
+            existing = wp.empty(shape, dtype=dtype, device=self._device)
+            self._device_buffers[name] = existing
+        return existing
 
     def posed(self, state: VesselState) -> PosedVessel:
         """This frame's vessel as an :class:`~xray_simulator.absorbers.Absorber`."""

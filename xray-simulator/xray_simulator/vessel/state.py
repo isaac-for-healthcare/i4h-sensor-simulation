@@ -13,13 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""One frame's vessel geometry and contrast. numpy only, so it imports without ``warp-lang``."""
+"""One frame's vessel geometry and contrast. numpy only, so it imports without ``warp-lang``.
+
+A state may also hold torch tensors on a device, so a solver that keeps the deformed wall on the
+GPU can hand it to the renderer without a host round trip. torch is imported only for those.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
+
+
+def is_device_array(values: Any) -> bool:
+    """Whether ``values`` is a torch tensor, which a state keeps where it is instead of copying to numpy."""
+    return type(values).__module__.split(".", 1)[0] == "torch"
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +44,10 @@ class VesselState:
         radii_mm: Lumen radius per node, ``(envs, nodes)`` or ``(nodes,)`` when undeformed.
         mu_per_mm: Attenuation the contrast adds over the carve's fill, per node, ``(envs,
             nodes)`` or ``(nodes,)``. Supplied by the transport model.
+
+    When ``points_mm`` is a torch tensor the state stays on its device: ``radii_mm`` and
+    ``mu_per_mm`` are moved there too, and ``edges`` stays a host array because the topology is
+    fixed and read once.
     """
 
     points_mm: np.ndarray
@@ -41,7 +55,15 @@ class VesselState:
     radii_mm: np.ndarray
     mu_per_mm: np.ndarray
 
+    @property
+    def on_device(self) -> bool:
+        """Whether the geometry is held as torch tensors rather than numpy."""
+        return is_device_array(self.points_mm)
+
     def __post_init__(self) -> None:
+        if is_device_array(self.points_mm):
+            self._init_on_device()
+            return
         points = np.asarray(self.points_mm, dtype=np.float32)
         if points.ndim != 3 or points.shape[-1] != 3:
             raise ValueError(f"points_mm must be (envs, nodes, 3), got {points.shape}")
@@ -61,5 +83,25 @@ class VesselState:
                 raise ValueError(f"{name} must be ({envs}, {nodes}) or ({nodes},), got {values.shape}")
             object.__setattr__(self, name, np.ascontiguousarray(values))
 
+    def _init_on_device(self) -> None:
+        import torch
 
-__all__ = ["VesselState"]
+        points = self.points_mm.to(torch.float32).contiguous()
+        if points.ndim != 3 or points.shape[-1] != 3:
+            raise ValueError(f"points_mm must be (envs, nodes, 3), got {tuple(points.shape)}")
+        envs, nodes = points.shape[0], points.shape[1]
+        edges = np.asarray(self.edges, dtype=np.int32).reshape(-1, 2)
+        if edges.size and (edges.min() < 0 or edges.max() >= nodes):
+            raise ValueError(f"edges index outside the {nodes} supplied nodes")
+        object.__setattr__(self, "points_mm", points)
+        object.__setattr__(self, "edges", edges)
+        for name in ("radii_mm", "mu_per_mm"):
+            values = torch.as_tensor(getattr(self, name), dtype=torch.float32, device=points.device)
+            if values.ndim == 1 and len(values) == nodes:
+                values = values.expand(envs, nodes)
+            if tuple(values.shape) != (envs, nodes):
+                raise ValueError(f"{name} must be ({envs}, {nodes}) or ({nodes},), got {tuple(values.shape)}")
+            object.__setattr__(self, name, values.contiguous())
+
+
+__all__ = ["VesselState", "is_device_array"]

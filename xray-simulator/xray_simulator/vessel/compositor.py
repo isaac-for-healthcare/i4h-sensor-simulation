@@ -34,7 +34,7 @@ from .attenuation import PosedVessel, VesselAttenuation
 from .carve import CarveResult, carve_lumen, node_contrast_mu_per_mm
 from .centerline import VesselTree
 from .contrast import ContrastAgent, HuToMu
-from .state import VesselState
+from .state import VesselState, is_device_array
 
 #: Iodine concentration a selective injection reaches in the lumen, mg I/mL. Used as the default
 #: saturation point of the subtracted channel.
@@ -93,6 +93,7 @@ class VesselContrast:
         self._curve = curve
         self._agent = agent if agent is not None else ContrastAgent()
         self._attenuation = VesselAttenuation(device=device)
+        self._rest_on_device: dict[str, VesselState] = {}
 
     @property
     def carve(self) -> CarveResult:
@@ -131,7 +132,7 @@ class VesselContrast:
 
     def state(
         self,
-        displacement_mm: np.ndarray | None = None,
+        displacement_mm: Any = None,
         concentration_mg_per_ml: np.ndarray | None = None,
     ) -> VesselState:
         """The rest vessel moved and refilled for one frame.
@@ -139,29 +140,66 @@ class VesselContrast:
         Displacement is added to the rest state rather than replacing it, so the composited
         centerline keeps the smoothing it was built with.
 
+        A torch displacement keeps the frame on its device: it is added to a copy of the rest
+        state held there, and the result renders without passing through host memory. That is
+        the form for a solver whose deformed wall is already on the GPU. A host concentration is
+        moved to the device; it comes from the transport model, which runs on the host.
+
         Args:
-            displacement_mm: Movement from rest, ``(envs, nodes, 3)``. ``None`` leaves it at rest.
+            displacement_mm: Movement from rest, ``(envs, nodes, 3)``, numpy or a torch tensor.
+                ``None`` leaves it at rest.
             concentration_mg_per_ml: Iodine per node, ``(envs, nodes)`` or ``(nodes,)``. ``None``
                 keeps the scan's own contrast.
         """
-        points_mm = self._rest.points_mm
-        if displacement_mm is not None:
+        rest = self._rest
+        if displacement_mm is not None and is_device_array(displacement_mm):
+            rest = self._rest_for(displacement_mm.device)
+            shift = displacement_mm.to(rest.points_mm.dtype)
+            points_mm = rest.points_mm + shift.reshape(-1, *rest.points_mm.shape[1:])
+        elif displacement_mm is not None:
             shift = np.asarray(displacement_mm, dtype=np.float32)
-            points_mm = points_mm + shift.reshape(-1, *points_mm.shape[1:])
-        mu_per_mm = self._rest.mu_per_mm
+            points_mm = rest.points_mm + shift.reshape(-1, *rest.points_mm.shape[1:])
+        else:
+            points_mm = rest.points_mm
+        mu_per_mm = rest.mu_per_mm
         if concentration_mg_per_ml is not None:
             mu_per_mm = self.mu_excess(concentration_mg_per_ml).astype(np.float32)
+            if rest.on_device:
+                import torch
+
+                # From pinned memory without blocking, so a frame's host-side concentration does
+                # not stall the device the way a pageable copy would.
+                host = torch.from_numpy(np.ascontiguousarray(mu_per_mm))
+                if rest.points_mm.is_cuda:
+                    host = host.pin_memory()
+                mu_per_mm = host.to(rest.points_mm.device, non_blocking=True)
         # Either input can carry the environment count: a batched concentration with no
         # displacement still needs the resting geometry repeated to match it.
         envs = max(points_mm.shape[0], mu_per_mm.shape[0] if mu_per_mm.ndim == 2 else 1)
         if points_mm.shape[0] != envs:
             if points_mm.shape[0] != 1:
                 raise ValueError(f"displacement has {points_mm.shape[0]} environments but concentration has {envs}")
-            points_mm = np.broadcast_to(points_mm, (envs, *points_mm.shape[1:]))
+            points_mm = _broadcast(points_mm, (envs, *points_mm.shape[1:]))
         if mu_per_mm.ndim == 2 and mu_per_mm.shape[0] != envs:
-            mu_per_mm = np.broadcast_to(mu_per_mm, (envs, mu_per_mm.shape[1]))
-        radii_mm = np.broadcast_to(self._rest.radii_mm[:1], (envs, self._rest.radii_mm.shape[1]))
-        return replace(self._rest, points_mm=points_mm, radii_mm=radii_mm, mu_per_mm=mu_per_mm)
+            mu_per_mm = _broadcast(mu_per_mm, (envs, mu_per_mm.shape[1]))
+        radii_mm = _broadcast(rest.radii_mm[:1], (envs, rest.radii_mm.shape[1]))
+        return replace(rest, points_mm=points_mm, radii_mm=radii_mm, mu_per_mm=mu_per_mm)
+
+    def _rest_for(self, device: Any) -> VesselState:
+        """The rest state on ``device``, copied there once and reused every frame."""
+        key = str(device)
+        cached = self._rest_on_device.get(key)
+        if cached is None:
+            import torch
+
+            cached = VesselState(
+                points_mm=torch.tensor(np.array(self._rest.points_mm), device=device),
+                edges=self._rest.edges,
+                radii_mm=torch.tensor(np.array(self._rest.radii_mm), device=device),
+                mu_per_mm=torch.tensor(np.array(self._rest.mu_per_mm), device=device),
+            )
+            self._rest_on_device[key] = cached
+        return cached
 
     def absorber(self, state: VesselState | None = None) -> PosedVessel:
         """A vessel state as an :class:`~xray_simulator.absorbers.Absorber`, at rest by default."""
@@ -194,6 +232,13 @@ class VesselContrast:
         path_mm = float(np.max(self._attenuation.line_integral(opacified, rays)))
         mu_per_mm = float(self.mu_excess(np.asarray([reference_mg_per_ml]))[0])
         return (0.0, max(mu_per_mm * path_mm, 1.0e-6))
+
+
+def _broadcast(values: Any, shape: tuple[int, ...]) -> Any:
+    """Repeat a leading environment of one, as a view, for numpy and torch alike."""
+    if is_device_array(values):
+        return values.expand(*shape)
+    return np.broadcast_to(values, shape)
 
 
 def subtract(live_transmission: Any, mask_transmission: Any) -> Any:
