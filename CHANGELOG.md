@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `CatheterAttenuation.line_integral_batch` integrates many catheters, each along its own projection, in one kernel launch and one upload, for a simulator rendering one frame per environment.
+
 - The ultrasound web example `examples/server.py` now reads its phantom and probes from JSON
   files: `--phantom` (objects as OBJ meshes or boxes, built-in materials, initial pose) and
   `--probes` default to `examples/configs/phantoms/abdomen.json` and
