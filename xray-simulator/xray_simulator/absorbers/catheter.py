@@ -32,6 +32,7 @@ Requires ``warp-lang`` (the ``warp`` extra).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -166,6 +167,34 @@ def _accumulate_catheter_line_integral(
     line_integral[row, column] = total
 
 
+@wp.kernel
+def _accumulate_catheter_line_integral_batch(
+    sources: wp.array(dtype=wp.vec3),
+    first_pixels: wp.array(dtype=wp.vec3),
+    column_steps: wp.array(dtype=wp.vec3),
+    row_steps: wp.array(dtype=wp.vec3),
+    starts: wp.array2d(dtype=wp.vec3),
+    ends: wp.array2d(dtype=wp.vec3),
+    mu_per_mm: wp.array2d(dtype=float),
+    segment_counts: wp.array(dtype=int),
+    radius_mm: float,
+    line_integral: wp.array3d(dtype=float),
+) -> None:
+    projection, row, column = wp.tid()
+    source = sources[projection]
+    beam = first_pixels[projection] + column_steps[projection] * float(column) + row_steps[projection] * float(row)
+    beam = beam - source
+    span = wp.length(beam)
+    total = float(0.0)
+    if span > 1.0e-6:
+        direction = beam / span
+        for index in range(segment_counts[projection]):
+            total += mu_per_mm[projection, index] * _cylinder_chord(
+                source, direction, starts[projection, index], ends[projection, index], radius_mm, span
+            )
+    line_integral[projection, row, column] = total
+
+
 class CatheterAttenuation:
     """The catheter's own contribution to a projection's line integral."""
 
@@ -173,6 +202,7 @@ class CatheterAttenuation:
         self._material = material if material is not None else CatheterMaterial()
         self._device = wp.get_device(device)
         self._line_integral: wp.array | None = None
+        self._batch_line_integral: wp.array | None = None
 
     @property
     def material(self) -> CatheterMaterial:
@@ -230,6 +260,93 @@ class CatheterAttenuation:
             )
         return read_out(buffer, as_torch=as_torch)
 
+    def line_integral_batch(
+        self,
+        points_mm: np.ndarray,
+        valid_nodes: Sequence[int],
+        radius_mm: float,
+        rays: Sequence[DetectorRays],
+        *,
+        as_torch: bool = False,
+    ) -> Any:
+        """Return :meth:`line_integral` for many catheters and projections in one launch.
+
+        Each catheter is integrated along its own projection, so a batch of environments costs one
+        kernel launch and one upload instead of one of each per environment.
+
+        Args:
+            points_mm: Nodes of every catheter, ``(batch, max_nodes, 3)``, each ordered base to tip.
+                Rows past a catheter's ``valid_nodes`` are ignored.
+            valid_nodes: Active node count per catheter, ``(batch,)``. Fewer than two transmit fully.
+            radius_mm: Shaft radius, shared by the batch.
+            rays: One projection per catheter, all of one detector size.
+            as_torch: Keep the result on this instance's device as a torch tensor.
+
+        Returns:
+            ``sum(mu_i * chord_i)`` per pixel, ``(batch, height, width)``.
+        """
+        points = np.asarray(points_mm, dtype=np.float32)
+        if points.ndim != 3 or points.shape[-1] != 3:
+            raise ValueError("points_mm must have shape (batch, max_nodes, 3)")
+        counts = np.asarray(valid_nodes, dtype=np.int64)
+        batch = points.shape[0]
+        if counts.shape != (batch,):
+            raise ValueError(f"valid_nodes must give one count per catheter, got shape {counts.shape} for {batch}")
+        if ((counts < 0) | (counts > points.shape[1])).any():
+            raise ValueError(f"valid_nodes must lie in [0, {points.shape[1]}], got {counts.tolist()}")
+        rays = list(rays)
+        if len(rays) != batch:
+            raise ValueError(f"rays must give one projection per catheter, got {len(rays)} for {batch}")
+        if batch == 0:
+            raise ValueError("a batch needs at least one catheter")
+        height, width = rays[0].height, rays[0].width
+        if any((ray.height, ray.width) != (height, width) for ray in rays):
+            raise ValueError("every projection in a batch must have the same detector size")
+        radius = float(radius_mm)
+        if not np.isfinite(radius) or radius <= 0.0:
+            raise ValueError(f"radius_mm must be positive and finite, got {radius_mm}")
+
+        spans = max(points.shape[1] - 1, 1)
+        starts = np.zeros((batch, spans, 3), dtype=np.float32)
+        ends = np.zeros_like(starts)
+        mu_per_mm = np.zeros((batch, spans), dtype=np.float32)
+        segment_counts = np.zeros(batch, dtype=np.int32)
+        for index, count in enumerate(counts):
+            active = points[index, :count]
+            if not np.isfinite(active).all():
+                raise ValueError(f"points_mm of catheter {index} must contain only finite values")
+            if count < 2:
+                continue
+            lengths_mm = np.linalg.norm(active[1:] - active[:-1], axis=-1)
+            carries_geometry = lengths_mm > _MIN_SEGMENT_MM
+            kept = int(carries_geometry.sum())
+            starts[index, :kept] = active[:-1][carries_geometry]
+            ends[index, :kept] = active[1:][carries_geometry]
+            mu_per_mm[index, :kept] = self._material.segment_mu_per_mm(lengths_mm)[carries_geometry]
+            segment_counts[index] = kept
+
+        vectors = np.asarray(
+            [[ray.source_mm, ray.first_pixel_mm, ray.column_step_mm, ray.row_step_mm] for ray in rays],
+            dtype=np.float32,
+        )
+        buffer = self._batch_buffer(batch=batch, height=height, width=width)
+        with wp.ScopedStream(torch_stream(self._device, as_torch)):
+            wp.launch(
+                _accumulate_catheter_line_integral_batch,
+                dim=(batch, height, width),
+                inputs=[
+                    *(wp.array(vectors[:, slot], dtype=wp.vec3, device=self._device) for slot in range(4)),
+                    wp.array(starts, dtype=wp.vec3, device=self._device),
+                    wp.array(ends, dtype=wp.vec3, device=self._device),
+                    wp.array(mu_per_mm, dtype=float, device=self._device),
+                    wp.array(segment_counts, dtype=int, device=self._device),
+                    radius,
+                    buffer,
+                ],
+                device=self._device,
+            )
+        return read_out(buffer, as_torch=as_torch)
+
     def posed(self, points_mm: np.ndarray, radius_mm: float) -> PosedCatheter:
         """This frame's catheter as an :class:`~xray_simulator.absorbers.Absorber`."""
         return PosedCatheter(self, np.asarray(points_mm, dtype=np.float32), float(radius_mm))
@@ -239,6 +356,12 @@ class CatheterAttenuation:
         if self._line_integral is None or self._line_integral.shape != (height, width):
             self._line_integral = wp.zeros((height, width), dtype=float, device=self._device)
         return self._line_integral
+
+    def _batch_buffer(self, *, batch: int, height: int, width: int) -> wp.array:
+        """The batched counterpart of :meth:`_buffer`."""
+        if self._batch_line_integral is None or self._batch_line_integral.shape != (batch, height, width):
+            self._batch_line_integral = wp.zeros((batch, height, width), dtype=float, device=self._device)
+        return self._batch_line_integral
 
 
 @dataclass(frozen=True, slots=True)
