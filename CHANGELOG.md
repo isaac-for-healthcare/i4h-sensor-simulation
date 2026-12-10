@@ -17,6 +17,11 @@
   forward renders. It samples the volume once per ray step through the texture unit, in place
   of eight point fetches. Gradients still use the software path.
   `examples/benchmark_render.py` times both changes
+- `SlangDiffDRRRenderer.render_batch` takes `cuda_stream` (a `torch.cuda.Stream` or raw
+  `CUstream` handle) with `as_torch=True` on the CUDA device. The pose upload, march and
+  readback then run on that stream instead of the default stream, so a batch can overlap work
+  queued on other streams. A batch smaller than an earlier one reuses its buffers instead of
+  reallocating them
 - Removed the `i4h` CLI wrapper. Run the X-ray simulator through its Python examples,
   the `xray-simulator` config-file launcher or its Dockerfile, and the ultrasound
   simulator through `build_and_run.sh`

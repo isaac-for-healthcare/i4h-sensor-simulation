@@ -80,6 +80,7 @@ Requirements:
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
@@ -317,6 +318,7 @@ class SlangDiffDRRRenderer:
         self._forward_fn = self._module.find_function("renderDRR_forward")
         self._forward_batch_fn = self._module.find_function("renderDRR_forward_batch")
         self._batch_cache = None
+        self._stream_batch_done = None
         self._backward_fn = self._module.find_function("renderDRR_backward")
         self._normalize_fn = self._module.find_function("normalizeImage")
         print("  Functions loaded: forward, backward, normalize")
@@ -488,6 +490,7 @@ class SlangDiffDRRRenderer:
         translations: np.ndarray,
         *,
         as_torch: bool = False,
+        cuda_stream=None,
     ):
         """Render one DRR per pose in a single dispatch (forward pass only).
 
@@ -500,6 +503,12 @@ class SlangDiffDRRRenderer:
             as_torch: Return a ``torch.Tensor``. On the CUDA device it is read
                 from the output buffer on the GPU without a host copy; on Vulkan
                 it is built from the host readback.
+            cuda_stream: A ``torch.cuda.Stream`` or raw ``CUstream`` handle to run the pose
+                upload, the march and the readback on, so the march neither waits for nor
+                blocks work queued on other streams. Needs the CUDA device and
+                ``as_torch=True``. The images are produced on that stream: a caller reading
+                them on another stream waits for it (``wait_stream``) and calls
+                ``record_stream`` on the tensor.
 
         Returns:
             float32 images of shape (N, H, W), as numpy or torch.
@@ -515,14 +524,14 @@ class SlangDiffDRRRenderer:
             raise ValueError("render_batch needs at least one pose")
         if as_torch and not TORCH_AVAILABLE:
             raise RuntimeError("as_torch=True requires PyTorch")
+        stream = self._torch_stream(cuda_stream, as_torch)
 
         cfg = self._cfg
         height, width = cfg.det_height_px, cfg.det_width_px
         vol_info, carm, _ = self._build_params((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
         poses_buffer, images_buffer = self._batch_buffers(num_poses)
-        poses_buffer.copy_from_numpy(np.ascontiguousarray(np.concatenate((rotations, translations), axis=1)))
-
-        self._forward_batch_fn.dispatch(
+        poses = np.ascontiguousarray(np.concatenate((rotations, translations), axis=1))
+        dispatch_args = dict(
             thread_count=slangpy.uint3(width, height, num_poses),
             muVolume=self._mu_texture,
             volumeSampler=self._sampler,
@@ -536,15 +545,57 @@ class SlangDiffDRRRenderer:
             hardwareSampling=int(cfg.hardware_sampling),
         )
 
+        if stream is None:
+            # Slang submits on the legacy default stream, which does not order itself after a
+            # non-blocking stream that may still be reading these buffers.
+            if self._stream_batch_done is not None:
+                torch.cuda.default_stream(self._stream_batch_done.device).wait_event(self._stream_batch_done)
+                self._stream_batch_done = None
+            poses_buffer.copy_from_numpy(poses)
+            self._forward_batch_fn.dispatch(**dispatch_args)
+        else:
+            with torch.cuda.stream(stream):
+                poses_buffer.to_torch(type=slangpy.DataType.float32, shape=(num_poses, 6)).copy_(
+                    torch.from_numpy(poses).pin_memory(), non_blocking=True
+                )
+            # A raw dispatch submits on the default stream whatever stream its options name,
+            # so record it into an encoder and submit that on the requested stream.
+            encoder = self._device.create_command_encoder()
+            self._forward_batch_fn.dispatch(command_encoder=encoder, **dispatch_args)
+            self._device.submit_command_buffers(
+                [encoder.finish()], cuda_stream=slangpy.NativeHandle.from_cuda_stream(stream.cuda_stream)
+            )
+
+        with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
+            images = self._batch_images(images_buffer, num_poses, as_torch)
+        if stream is not None:
+            self._stream_batch_done = torch.cuda.Event()
+            self._stream_batch_done.record(stream)
+        return images
+
+    def _torch_stream(self, cuda_stream, as_torch: bool):
+        """The torch stream for ``render_batch``'s ``cuda_stream``, or None for the default stream."""
+        if cuda_stream is None:
+            return None
+        if self._cfg.device_type != "cuda" or not as_torch:
+            raise ValueError("cuda_stream needs the CUDA device and as_torch=True")
+        if isinstance(cuda_stream, torch.cuda.Stream):
+            return cuda_stream
+        return torch.cuda.ExternalStream(int(cuda_stream))
+
+    def _batch_images(self, images_buffer, num_poses: int, as_torch: bool):
+        """Copy the batch out of ``images_buffer`` and apply the display processing."""
+        cfg = self._cfg
+        height, width = cfg.det_height_px, cfg.det_width_px
         if as_torch:
             if self._cfg.device_type == "cuda":
                 # The buffer is reused by the next call, so hand out a copy.
                 images = images_buffer.to_torch(type=slangpy.DataType.float32, shape=(num_poses, height, width)).clone()
             else:
-                images = torch.from_numpy(images_buffer.to_numpy().view(np.float32).reshape(num_poses, height, width))
+                images = torch.from_numpy(self._host_images(images_buffer, num_poses))
             lib = torch
         else:
-            images = images_buffer.to_numpy().view(np.float32).reshape(num_poses, height, width).copy()
+            images = self._host_images(images_buffer, num_poses).copy()
             lib = np
 
         if cfg.normalize:
@@ -556,11 +607,21 @@ class SlangDiffDRRRenderer:
             images = 1.0 - images
         return images
 
+    def _host_images(self, images_buffer, num_poses: int) -> np.ndarray:
+        height, width = self._cfg.det_height_px, self._cfg.det_width_px
+        return images_buffer.to_numpy().view(np.float32)[: num_poses * height * width].reshape(num_poses, height, width)
+
     def _batch_buffers(self, num_poses: int):
-        """Pose and image buffers for ``num_poses``, reused while the batch size holds."""
+        """Pose and image buffers holding at least ``num_poses``; a smaller batch uses their prefix.
+
+        Only a larger batch replaces them, after any side-stream batch still reading them is done.
+        """
         cached = self._batch_cache
-        if cached is not None and cached[0] == num_poses:
+        if cached is not None and cached[0] >= num_poses:
             return cached[1], cached[2]
+        if self._stream_batch_done is not None:
+            self._stream_batch_done.synchronize()
+            self._stream_batch_done = None
         usage = slangpy.BufferUsage.shader_resource | slangpy.BufferUsage.unordered_access
         poses_buffer = self._device.create_buffer(element_count=6 * num_poses, struct_size=4, usage=usage)
         images_buffer = self._device.create_buffer(

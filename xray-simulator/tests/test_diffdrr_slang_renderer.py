@@ -150,6 +150,70 @@ def test_a_torch_batch_stays_on_the_gpu_and_survives_the_next_call():
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("device_type", ["cuda", "vulkan"])
+def test_a_smaller_batch_after_a_larger_one_renders_only_its_own_poses(device_type):
+    renderer = _phantom_renderer(device_type, normalize=False, invert=False)
+    renderer.render_batch(ROTATIONS, TRANSLATIONS)
+
+    smaller = renderer.render_batch(ROTATIONS[1:], TRANSLATIONS[1:])
+
+    assert smaller.shape == (2, 48, 64)
+    for index in (1, 2):
+        np.testing.assert_allclose(smaller[index - 1], renderer.render(ROTATIONS[index], TRANSLATIONS[index]), atol=1e-6)
+
+
+def _cuda_torch():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available to torch")
+    return torch
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("raw_handle", [False, True], ids=["torch-stream", "raw-handle"])
+def test_a_batch_on_a_side_stream_matches_the_default_stream(raw_handle):
+    torch = _cuda_torch()
+    renderer = _phantom_renderer("cuda", normalize=True, invert=True)
+    expected = renderer.render_batch(ROTATIONS, TRANSLATIONS, as_torch=True)
+    side = torch.cuda.Stream()
+
+    images = renderer.render_batch(
+        ROTATIONS, TRANSLATIONS, as_torch=True, cuda_stream=side.cuda_stream if raw_handle else side
+    )
+    torch.cuda.current_stream().wait_stream(side)
+
+    assert torch.equal(images, expected)
+    # The next default-stream batch overwrites the shared buffers only after the side stream's read.
+    reversed_images = renderer.render_batch(ROTATIONS[::-1].copy(), TRANSLATIONS[::-1].copy(), as_torch=True)
+    torch.testing.assert_close(reversed_images, expected.flip(0), atol=1e-6, rtol=0)
+
+
+@pytest.mark.gpu
+def test_a_side_stream_batch_does_not_wait_for_the_default_stream():
+    torch = _cuda_torch()
+    renderer = _phantom_renderer("cuda", normalize=False, invert=False)
+    renderer.render_batch(ROTATIONS, TRANSLATIONS, as_torch=True)
+    side = torch.cuda.Stream()
+    torch.cuda.synchronize()
+
+    torch.cuda._sleep(2_000_000_000)  # keeps the default stream busy for about a second
+    renderer.render_batch(ROTATIONS, TRANSLATIONS, as_torch=True, cuda_stream=side)
+    side.synchronize()
+
+    assert not torch.cuda.default_stream().query()
+    torch.cuda.synchronize()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("device_type", "as_torch"), [("cuda", False), ("vulkan", True)], ids=["numpy", "vulkan"])
+def test_a_side_stream_needs_a_cuda_torch_batch(device_type, as_torch):
+    torch = _cuda_torch()
+    renderer = _phantom_renderer(device_type)
+    with pytest.raises(ValueError, match="cuda_stream"):
+        renderer.render_batch(ROTATIONS, TRANSLATIONS, as_torch=as_torch, cuda_stream=torch.cuda.Stream())
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("device_type", ["cuda", "vulkan"])
 def test_hardware_sampling_matches_the_software_line_integrals(device_type):
     """One filtered fetch per step instead of eight point fetches gives the same attenuation."""
     software = _phantom_renderer(device_type, normalize=False, invert=False)
