@@ -290,10 +290,119 @@ def test_a_torch_result_stays_on_the_device_and_matches_the_numpy_one(device: st
     np.testing.assert_array_equal(second.cpu().numpy(), expected)
     # Each call hands out its own tensor rather than a view onto the reused buffer.
     assert not torch.equal(first, second)
-    empty = compositor.line_integral(
-        np.zeros((2, 3), dtype=np.float32), 2.0, _rays(), as_torch=True
-    )
+    empty = compositor.line_integral(np.zeros((2, 3), dtype=np.float32), 2.0, _rays(), as_torch=True)
     assert empty.device == torch.device(device) and not empty.any()
+
+
+def _tilted_rays(angle_rad: float) -> DetectorRays:
+    cosine, sine = np.cos(angle_rad), np.sin(angle_rad)
+    axes = np.array([[cosine, 0.0, -sine], [0.0, 1.0, 0.0], [sine, 0.0, cosine]])
+    return DetectorRays.from_axes(
+        axes,
+        np.zeros(3),
+        source_to_detector_mm=SDD_MM,
+        source_to_isocenter_mm=SID_MM,
+        width=DETECTOR_PX,
+        height=DETECTOR_PX,
+        pixel_spacing_mm=PIXEL_MM,
+    )
+
+
+def _batch_of_catheters() -> tuple[np.ndarray, list[int], list[DetectorRays]]:
+    """Four catheters of different lengths, one with coincident nodes, each on its own projection."""
+    longest = 41
+    points = np.zeros((4, longest, 3), dtype=np.float32)
+    points[0] = _straight_catheter()
+    points[1, :21] = _straight_catheter(-5.0, 15.0, 21)
+    points[1, :21, 1] = np.linspace(-8.0, 8.0, 21)
+    points[2, :2] = [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
+    points[3, :31] = _straight_catheter(-10.0, 20.0, 31)
+    points[3, 10:12] = points[3, 10]
+    # Padding past the valid nodes must not be read, so make it loud.
+    points[1, 21:] = 1.0e4
+    rays = [_tilted_rays(angle) for angle in (0.0, 0.3, -0.2, 0.6)]
+    return points, [41, 21, 2, 31], rays
+
+
+def test_a_batch_matches_one_call_per_catheter() -> None:
+    material = CatheterMaterial(shaft_mu_per_mm=0.8, tip_mu_per_mm=3.0, tip_length_mm=4.0)
+    compositor = CatheterAttenuation(material, device="cpu")
+    points, valid, rays = _batch_of_catheters()
+
+    batch = compositor.line_integral_batch(points, valid, 0.7, rays)
+
+    assert batch.shape == (4, DETECTOR_PX, DETECTOR_PX)
+    for index, (count, ray) in enumerate(zip(valid, rays, strict=True)):
+        expected = compositor.line_integral(points[index, :count], 0.7, ray)
+        np.testing.assert_allclose(batch[index], expected, rtol=1e-6, atol=1e-6)
+    assert batch[0].any() and batch[1].any() and not batch[2].any()
+
+
+def test_a_catheter_with_too_few_nodes_transmits_fully_in_a_batch() -> None:
+    points, _, rays = _batch_of_catheters()
+    batch = _shaft().line_integral_batch(points, [0, 1, 41, 0], 2.0, rays)
+    assert not batch[0].any() and not batch[1].any() and not batch[3].any()
+    assert batch[2].any()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_a_batched_torch_result_stays_on_the_device(device: str) -> None:
+    torch = pytest.importorskip("torch")
+    import warp as wp
+
+    if device.startswith("cuda") and not (wp.is_cuda_available() and torch.cuda.is_available()):
+        pytest.skip("no CUDA device for both Warp and torch")
+    compositor = CatheterAttenuation(_shaft().material, device=device)
+    points, valid, rays = _batch_of_catheters()
+
+    first = compositor.line_integral_batch(points, valid, 2.0, rays, as_torch=True)
+    points[0, :, 1] += 10.0
+    second = compositor.line_integral_batch(points, valid, 2.0, rays, as_torch=True)
+    expected = compositor.line_integral_batch(points, valid, 2.0, rays)
+
+    assert isinstance(second, torch.Tensor) and second.device == torch.device(device)
+    np.testing.assert_array_equal(second.cpu().numpy(), expected)
+    assert not torch.equal(first, second)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda points, valid, rays: (points[..., :2], valid, rays), "points_mm must have shape"),
+        (lambda points, valid, rays: (points, valid[:3], rays), "one count per catheter"),
+        (lambda points, valid, rays: (points, [42, 0, 0, 0], rays), "valid_nodes must lie in"),
+        (lambda points, valid, rays: (points, valid, rays[:3]), "one projection per catheter"),
+        (
+            lambda points, valid, rays: (
+                points,
+                valid,
+                [
+                    *rays[:3],
+                    DetectorRays(
+                        rays[3].source_mm,
+                        rays[3].first_pixel_mm,
+                        rays[3].column_step_mm,
+                        rays[3].row_step_mm,
+                        DETECTOR_PX // 2,
+                        DETECTOR_PX,
+                    ),
+                ],
+            ),
+            "same detector size",
+        ),
+    ],
+)
+def test_a_malformed_batch_is_rejected(change, message: str) -> None:
+    points, valid, rays = change(*_batch_of_catheters())
+    with pytest.raises(ValueError, match=message):
+        _shaft().line_integral_batch(points, valid, 2.0, rays)
+
+
+def test_a_batch_rejects_non_finite_active_nodes() -> None:
+    points, valid, rays = _batch_of_catheters()
+    points[3, 5, 0] = np.nan
+    with pytest.raises(ValueError, match="catheter 3"):
+        _shaft().line_integral_batch(points, valid, 2.0, rays)
 
 
 @pytest.mark.parametrize(
