@@ -315,7 +315,11 @@ class SlangDiffDRRRenderer:
 
         # Get entry points for differentiable rendering
         self._forward_fn = self._module.find_function("renderDRR_forward")
-        self._forward_batch_fn = self._module.find_function("renderDRR_forward_batch")
+        # 8x8 pixel tiles rather than slangpy's default 32x1 rows: neighbouring rays of a tile sample
+        # neighbouring voxels, which the texture cache serves better. Each thread still renders one pixel.
+        self._forward_batch_fn = self._module.find_function("renderDRR_forward_batch").thread_group_size(
+            slangpy.uint3(8, 8, 1)
+        )
         self._batch_cache = None
         self._backward_fn = self._module.find_function("renderDRR_backward")
         self._normalize_fn = self._module.find_function("normalizeImage")

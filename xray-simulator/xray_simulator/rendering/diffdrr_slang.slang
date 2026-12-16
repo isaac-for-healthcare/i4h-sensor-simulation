@@ -180,27 +180,17 @@ float trilinearSample(
     float w011 = (1.0f - frac.x) * frac.y * frac.z;
     float w111 = frac.x * frac.y * frac.z;
 
-    // Sample the 8 corners using hardware texture sampling (non-differentiable)
-    float3 texelSize = float3(1.0f) / float3(dimensions);
-
-    float3 uv000 = (float3(idx0) + float3(0.5f)) * texelSize;
-    float3 uv100 = (float3(idx1.x, idx0.y, idx0.z) + float3(0.5f)) * texelSize;
-    float3 uv010 = (float3(idx0.x, idx1.y, idx0.z) + float3(0.5f)) * texelSize;
-    float3 uv110 = (float3(idx1.x, idx1.y, idx0.z) + float3(0.5f)) * texelSize;
-    float3 uv001 = (float3(idx0.x, idx0.y, idx1.z) + float3(0.5f)) * texelSize;
-    float3 uv101 = (float3(idx1.x, idx0.y, idx1.z) + float3(0.5f)) * texelSize;
-    float3 uv011 = (float3(idx0.x, idx1.y, idx1.z) + float3(0.5f)) * texelSize;
-    float3 uv111 = (float3(idx1) + float3(0.5f)) * texelSize;
-
-    // Sample with no_diff() - we don't need gradients through the texture lookup
-    float v000 = no_diff(volume.SampleLevel(sampler, uv000, 0.0));
-    float v100 = no_diff(volume.SampleLevel(sampler, uv100, 0.0));
-    float v010 = no_diff(volume.SampleLevel(sampler, uv010, 0.0));
-    float v110 = no_diff(volume.SampleLevel(sampler, uv110, 0.0));
-    float v001 = no_diff(volume.SampleLevel(sampler, uv001, 0.0));
-    float v101 = no_diff(volume.SampleLevel(sampler, uv101, 0.0));
-    float v011 = no_diff(volume.SampleLevel(sampler, uv011, 0.0));
-    float v111 = no_diff(volume.SampleLevel(sampler, uv111, 0.0));
+    // Read the 8 corner voxels directly. idx0 and idx1 are already clamped to the volume,
+    // so these are the texels a filtered fetch at each texel centre would return, without
+    // the texture unit's filtering (non-differentiable).
+    float v000 = no_diff(volume.Load(int4(idx0.x, idx0.y, idx0.z, 0)));
+    float v100 = no_diff(volume.Load(int4(idx1.x, idx0.y, idx0.z, 0)));
+    float v010 = no_diff(volume.Load(int4(idx0.x, idx1.y, idx0.z, 0)));
+    float v110 = no_diff(volume.Load(int4(idx1.x, idx1.y, idx0.z, 0)));
+    float v001 = no_diff(volume.Load(int4(idx0.x, idx0.y, idx1.z, 0)));
+    float v101 = no_diff(volume.Load(int4(idx1.x, idx0.y, idx1.z, 0)));
+    float v011 = no_diff(volume.Load(int4(idx0.x, idx1.y, idx1.z, 0)));
+    float v111 = no_diff(volume.Load(int4(idx1.x, idx1.y, idx1.z, 0)));
 
     // Weighted sum - gradients flow through the weights
     return w000 * v000 + w100 * v100 + w010 * v010 + w110 * v110 +
