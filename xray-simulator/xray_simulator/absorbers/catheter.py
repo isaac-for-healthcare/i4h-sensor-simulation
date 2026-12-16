@@ -168,6 +168,68 @@ def _accumulate_catheter_line_integral(
 
 
 @wp.kernel
+def _segment_pixel_bounds(
+    sources: wp.array(dtype=wp.vec3),
+    first_pixels: wp.array(dtype=wp.vec3),
+    column_steps: wp.array(dtype=wp.vec3),
+    row_steps: wp.array(dtype=wp.vec3),
+    starts: wp.array2d(dtype=wp.vec3),
+    ends: wp.array2d(dtype=wp.vec3),
+    segment_counts: wp.array(dtype=int),
+    radius_mm: float,
+    bounds: wp.array2d(dtype=wp.vec4),
+) -> None:
+    """A pixel box ``(column min, column max, row min, row max)`` holding every ray that can cross a span.
+
+    Both ends are projected onto the detector and padded by twice the shaft's projected radius plus two
+    pixels; the projected span lies between its ends, so a ray outside the box misses the span entirely.
+    Degenerate geometry gets an unbounded box.
+    """
+    projection, index = wp.tid()
+    unbounded = wp.vec4(-1.0e30, 1.0e30, -1.0e30, 1.0e30)
+    if index >= segment_counts[projection]:
+        bounds[projection, index] = unbounded
+        return
+    source = sources[projection]
+    first = first_pixels[projection]
+    column_step = column_steps[projection]
+    row_step = row_steps[projection]
+    normal = wp.cross(column_step, row_step)
+    column_sq = wp.dot(column_step, column_step)
+    row_sq = wp.dot(row_step, row_step)
+    lo_u = float(1.0e30)
+    hi_u = float(-1.0e30)
+    lo_v = float(1.0e30)
+    hi_v = float(-1.0e30)
+    ok = int(1)
+    for end in range(2):
+        point = starts[projection, index]
+        if end == 1:
+            point = ends[projection, index]
+        toward = point - source
+        facing = wp.dot(toward, normal)
+        if wp.abs(facing) < 1.0e-12:
+            ok = 0
+        else:
+            scale = wp.dot(first - source, normal) / facing  # detector distance over point distance, along the ray
+            if scale <= 0.0:
+                ok = 0
+            else:
+                on_detector = source + toward * scale - first
+                u = wp.dot(on_detector, column_step) / column_sq
+                v = wp.dot(on_detector, row_step) / row_sq
+                pad = 2.0 * radius_mm * scale / wp.sqrt(wp.min(column_sq, row_sq)) + 2.0
+                lo_u = wp.min(lo_u, u - pad)
+                hi_u = wp.max(hi_u, u + pad)
+                lo_v = wp.min(lo_v, v - pad)
+                hi_v = wp.max(hi_v, v + pad)
+    if ok == 0:
+        bounds[projection, index] = unbounded
+    else:
+        bounds[projection, index] = wp.vec4(lo_u, hi_u, lo_v, hi_v)
+
+
+@wp.kernel
 def _accumulate_catheter_line_integral_batch(
     sources: wp.array(dtype=wp.vec3),
     first_pixels: wp.array(dtype=wp.vec3),
@@ -177,10 +239,13 @@ def _accumulate_catheter_line_integral_batch(
     ends: wp.array2d(dtype=wp.vec3),
     mu_per_mm: wp.array2d(dtype=float),
     segment_counts: wp.array(dtype=int),
+    bounds: wp.array2d(dtype=wp.vec4),
     radius_mm: float,
     line_integral: wp.array3d(dtype=float),
 ) -> None:
     projection, row, column = wp.tid()
+    u = float(column)
+    v = float(row)
     source = sources[projection]
     beam = first_pixels[projection] + column_steps[projection] * float(column) + row_steps[projection] * float(row)
     beam = beam - source
@@ -189,9 +254,12 @@ def _accumulate_catheter_line_integral_batch(
     if span > 1.0e-6:
         direction = beam / span
         for index in range(segment_counts[projection]):
-            total += mu_per_mm[projection, index] * _cylinder_chord(
-                source, direction, starts[projection, index], ends[projection, index], radius_mm, span
-            )
+            # A span whose pixel box misses this pixel has a zero chord here, and adding zero changes nothing.
+            box = bounds[projection, index]
+            if u >= box[0] and u <= box[1] and v >= box[2] and v <= box[3]:
+                total += mu_per_mm[projection, index] * _cylinder_chord(
+                    source, direction, starts[projection, index], ends[projection, index], radius_mm, span
+                )
     line_integral[projection, row, column] = total
 
 
@@ -203,6 +271,7 @@ class CatheterAttenuation:
         self._device = wp.get_device(device)
         self._line_integral: wp.array | None = None
         self._batch_line_integral: wp.array | None = None
+        self._bounds: wp.array | None = None
 
     @property
     def material(self) -> CatheterMaterial:
@@ -314,15 +383,27 @@ class CatheterAttenuation:
         )
         buffer = self._batch_buffer(batch=batch, height=height, width=width)
         with wp.ScopedStream(torch_stream(self._device, as_torch)):
+            rays = [wp.array(vectors[:, slot], dtype=wp.vec3, device=self._device) for slot in range(4)]
+            starts_device = wp.array(starts, dtype=wp.vec3, device=self._device)
+            ends_device = wp.array(ends, dtype=wp.vec3, device=self._device)
+            counts_device = wp.array(segment_counts, dtype=int, device=self._device)
+            bounds = self._bounds_buffer(batch=batch, spans=starts.shape[1])
+            wp.launch(
+                _segment_pixel_bounds,
+                dim=(batch, starts.shape[1]),
+                inputs=[*rays, starts_device, ends_device, counts_device, radius, bounds],
+                device=self._device,
+            )
             wp.launch(
                 _accumulate_catheter_line_integral_batch,
                 dim=(batch, height, width),
                 inputs=[
-                    *(wp.array(vectors[:, slot], dtype=wp.vec3, device=self._device) for slot in range(4)),
-                    wp.array(starts, dtype=wp.vec3, device=self._device),
-                    wp.array(ends, dtype=wp.vec3, device=self._device),
+                    *rays,
+                    starts_device,
+                    ends_device,
                     wp.array(mu_per_mm, dtype=float, device=self._device),
-                    wp.array(segment_counts, dtype=int, device=self._device),
+                    counts_device,
+                    bounds,
                     radius,
                     buffer,
                 ],
@@ -388,6 +469,12 @@ class CatheterAttenuation:
         if self._line_integral is None or self._line_integral.shape != (height, width):
             self._line_integral = wp.zeros((height, width), dtype=float, device=self._device)
         return self._line_integral
+
+    def _bounds_buffer(self, *, batch: int, spans: int) -> wp.array:
+        """Per-span pixel boxes of a batch, reused while the batch keeps its shape."""
+        if self._bounds is None or self._bounds.shape != (batch, spans):
+            self._bounds = wp.zeros((batch, spans), dtype=wp.vec4, device=self._device)
+        return self._bounds
 
     def _batch_buffer(self, *, batch: int, height: int, width: int) -> wp.array:
         """The batched counterpart of :meth:`_buffer`."""
