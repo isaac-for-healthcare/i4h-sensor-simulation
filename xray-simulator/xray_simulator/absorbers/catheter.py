@@ -306,24 +306,7 @@ class CatheterAttenuation:
         if not np.isfinite(radius) or radius <= 0.0:
             raise ValueError(f"radius_mm must be positive and finite, got {radius_mm}")
 
-        spans = max(points.shape[1] - 1, 1)
-        starts = np.zeros((batch, spans, 3), dtype=np.float32)
-        ends = np.zeros_like(starts)
-        mu_per_mm = np.zeros((batch, spans), dtype=np.float32)
-        segment_counts = np.zeros(batch, dtype=np.int32)
-        for index, count in enumerate(counts):
-            active = points[index, :count]
-            if not np.isfinite(active).all():
-                raise ValueError(f"points_mm of catheter {index} must contain only finite values")
-            if count < 2:
-                continue
-            lengths_mm = np.linalg.norm(active[1:] - active[:-1], axis=-1)
-            carries_geometry = lengths_mm > _MIN_SEGMENT_MM
-            kept = int(carries_geometry.sum())
-            starts[index, :kept] = active[:-1][carries_geometry]
-            ends[index, :kept] = active[1:][carries_geometry]
-            mu_per_mm[index, :kept] = self._material.segment_mu_per_mm(lengths_mm)[carries_geometry]
-            segment_counts[index] = kept
+        starts, ends, mu_per_mm, segment_counts = self._batch_segments(points, counts)
 
         vectors = np.asarray(
             [[ray.source_mm, ray.first_pixel_mm, ray.column_step_mm, ray.row_step_mm] for ray in rays],
@@ -346,6 +329,55 @@ class CatheterAttenuation:
                 device=self._device,
             )
         return read_out(buffer, as_torch=as_torch)
+
+    def _batch_segments(
+        self, points: np.ndarray, counts: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Each catheter's spans longer than ``_MIN_SEGMENT_MM``, packed from slot 0, with their coefficients.
+
+        The whole batch at once: the same per-span length, threshold and
+        :meth:`CatheterMaterial.segment_mu_per_mm` arithmetic as one catheter at a time, so the
+        arrays are identical to a per-catheter loop.
+        """
+        batch, nodes = points.shape[:2]
+        spans = max(nodes - 1, 1)
+        starts = np.zeros((batch, spans, 3), dtype=np.float32)
+        ends = np.zeros_like(starts)
+        mu_per_mm = np.zeros((batch, spans), dtype=np.float32)
+        segment_counts = np.zeros(batch, dtype=np.int32)
+        active_node = np.arange(nodes)[None, :] < counts[:, None]
+        finite = np.isfinite(points).all(axis=-1) | ~active_node
+        bad = np.flatnonzero(~finite.all(axis=1))
+        if bad.size:
+            raise ValueError(f"points_mm of catheter {int(bad[0])} must contain only finite values")
+        if nodes < 2:
+            return starts, ends, mu_per_mm, segment_counts
+        with np.errstate(invalid="ignore", over="ignore"):  # inactive padding may hold inf or nan
+            lengths_mm = np.linalg.norm(points[:, 1:] - points[:, :-1], axis=-1)
+        active_span = np.arange(nodes - 1)[None, :] < (counts - 1)[:, None]
+        carries_geometry = active_span & (lengths_mm > _MIN_SEGMENT_MM)
+        # segment_mu_per_mm per catheter: the distance to the tip is a reversed running sum of that
+        # catheter's active spans. Inactive spans are zero, so prepending them to the reversed sum adds
+        # 0.0 and leaves every partial sum unchanged.
+        material = self._material
+        lengths64 = np.where(active_span, lengths_mm, 0.0).astype(np.float64)
+        distance_to_tip_mm = np.cumsum(lengths64[:, ::-1], axis=1)[:, ::-1] - 0.5 * lengths64
+        mu = np.where(distance_to_tip_mm <= material.tip_length_mm, material.tip_mu_per_mm, material.shaft_mu_per_mm)
+        mu = mu.astype(np.float32)
+        segment_counts[:] = carries_geometry.sum(axis=1)
+        if np.array_equal(carries_geometry, active_span):
+            # No span is dropped, so every kept span stays in its own slot.
+            keep = carries_geometry[..., None]
+            starts[:, : nodes - 1] = np.where(keep, points[:, :-1], 0)
+            ends[:, : nodes - 1] = np.where(keep, points[:, 1:], 0)
+            mu_per_mm[:, : nodes - 1] = np.where(carries_geometry, mu, 0)
+            return starts, ends, mu_per_mm, segment_counts
+        rows, cols = np.nonzero(carries_geometry)
+        slots = (np.cumsum(carries_geometry, axis=1) - 1)[rows, cols]
+        starts[rows, slots] = points[rows, cols]
+        ends[rows, slots] = points[rows, cols + 1]
+        mu_per_mm[rows, slots] = mu[rows, cols]
+        return starts, ends, mu_per_mm, segment_counts
 
     def posed(self, points_mm: np.ndarray, radius_mm: float) -> PosedCatheter:
         """This frame's catheter as an :class:`~xray_simulator.absorbers.Absorber`."""
