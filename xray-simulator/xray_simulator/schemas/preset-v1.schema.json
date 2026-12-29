@@ -119,7 +119,7 @@
             "enabled": {
               "type": "boolean",
               "default": false,
-              "description": "Apply gain/bias, Poisson noise, Gaussian noise, then blur before display mapping."
+              "description": "Apply scatter, gain/bias, Poisson noise, Gaussian noise, blur, persistence, then sharpening before display mapping."
             },
             "gain": {
               "type": "number",
@@ -158,6 +158,38 @@
               "minimum": 0,
               "default": 0,
               "description": "Non-negative random seed, or null for fresh randomness."
+            },
+            "scatter_fraction": {
+              "type": "number",
+              "minimum": 0,
+              "exclusiveMaximum": 1,
+              "default": 0,
+              "description": "Scatter share of the detected signal, S / (P + S); zero disables it. The total signal level is held constant."
+            },
+            "scatter_sigma_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "default": 30,
+              "description": "Gaussian standard deviation of the scatter haze, in millimeters at the detector."
+            },
+            "persistence": {
+              "type": "number",
+              "minimum": 0,
+              "exclusiveMaximum": 1,
+              "default": 0,
+              "description": "Share of the previous output kept in each cine or stream frame; zero disables it. Single-frame renders are not affected."
+            },
+            "sharpen_amount": {
+              "type": "number",
+              "minimum": 0,
+              "default": 0,
+              "description": "Unsharp-mask strength; zero disables it."
+            },
+            "sharpen_sigma_px": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "default": 1,
+              "description": "Gaussian standard deviation of the unsharp mask, in pixels."
             }
           }
         },

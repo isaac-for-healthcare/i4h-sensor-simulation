@@ -26,7 +26,7 @@ import warnings
 from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import TYPE_CHECKING, Iterator, Sequence
 
 import numpy as np
 
@@ -40,6 +40,9 @@ from .geometry import (
     volume_center_xyz_mm,
 )
 from .volume import PreprocessedVolume
+
+if TYPE_CHECKING:
+    from .rendering.realism import PersistenceState
 
 
 def _as_display_settings(appearance: str | DisplaySettings) -> DisplaySettings:
@@ -430,6 +433,9 @@ class xray_simulator:
         sequence whose frames get their own noise, or a ``None`` seed for fresh noise on
         every call.
 
+        Each call is an exposure of its own, so ``realism.persistence`` has no effect here:
+        there is no previous frame. :meth:`render_cine` and :meth:`stream` apply it.
+
         Args:
             rotation: Euler angles (rx, ry, rz) in radians.
             translation: Translation (tx, ty, tz) in mm.
@@ -446,7 +452,7 @@ class xray_simulator:
         self._autosave(frame)
         return frame
 
-    def _render_pose(self, pose: Pose, frame_idx: int = 0) -> Frame:
+    def _render_pose(self, pose: Pose, frame_idx: int = 0, state: PersistenceState | None = None) -> Frame:
         """Render one frame at a pose, without the view check or the automatic save."""
         start_time = time.perf_counter()
 
@@ -455,7 +461,7 @@ class xray_simulator:
 
         # Apply realism if enabled
         if self._config.realism.enabled:
-            image = self._apply_realism(image, seed_offset=frame_idx)
+            image = self._apply_realism(image, seed_offset=frame_idx, state=state)
 
         intensity = image if self._config.output.keep_intensity else None
         image = self._to_display(image)
@@ -487,6 +493,9 @@ class xray_simulator:
     ) -> CineSequence:
         """Render a cine (movie) sequence of fluoroscopy frames.
 
+        With ``realism.persistence`` set, each frame keeps part of the one before it. The
+        first frame of every call starts clean.
+
         Args:
             poses: Sequence of Pose objects or dicts with rotation/translation.
             fps: Target frames per second (for metadata).
@@ -495,8 +504,12 @@ class xray_simulator:
         Returns:
             CineSequence containing all rendered frames.
         """
+        # Imported here: the rendering package loads the GPU modules.
+        from .rendering.realism import PersistenceState
+
         frames = []
         n_frames = len(poses)
+        state = PersistenceState()
 
         for i, pose_data in enumerate(poses):
             if isinstance(pose_data, Pose):
@@ -506,7 +519,7 @@ class xray_simulator:
 
             self._check_view_frame(pose)
 
-            frames.append(self._render_pose(pose, frame_idx=i))
+            frames.append(self._render_pose(pose, frame_idx=i, state=state))
 
             if progress and (i + 1) % 10 == 0:
                 current_fps = 1000.0 / np.mean(list(self._frame_times)[-10:])
@@ -547,6 +560,10 @@ class xray_simulator:
         :meth:`render_cine`; repeated streams over the same poses also repeat their noise. A
         ``None`` seed draws fresh noise for every frame, at the cost of reproducibility.
 
+        ``realism.persistence`` carries over between the frames of one call only, as in
+        :meth:`render_cine`: each stream starts clean, and streams that run side by side do
+        not mix.
+
         Args:
             pose_generator: Iterator yielding Pose objects or dicts.
             max_frames: Maximum number of frames to generate (None = unlimited).
@@ -564,7 +581,11 @@ class xray_simulator:
             >>> for frame in simulator.stream(pose_gen(), max_frames=100):
             ...     process_frame(frame)
         """
+        # Imported here: the rendering package loads the GPU modules.
+        from .rendering.realism import PersistenceState
+
         frame_idx = 0
+        state = PersistenceState()
 
         for pose_data in pose_generator:
             if max_frames is not None and frame_idx >= max_frames:
@@ -576,7 +597,7 @@ class xray_simulator:
                 pose = Pose.from_dict(pose_data)
 
             self._check_view_frame(pose)
-            frame = self._render_pose(pose, frame_idx=frame_idx)
+            frame = self._render_pose(pose, frame_idx=frame_idx, state=state)
             self._autosave(frame)
 
             yield frame
@@ -659,12 +680,14 @@ class xray_simulator:
         self,
         image: np.ndarray,
         seed_offset: int = 0,
+        state: PersistenceState | None = None,
     ) -> np.ndarray:
         """Apply realism post-processing to a frame, in intensity units."""
         from xray_simulator.rendering.realism import RealismConfig, apply_realism
 
         cfg = self._config.realism
         base_seed = cfg.seed
+        spacing_x, spacing_y = self._config.geometry.pixel_spacing_xy_mm
 
         realism_cfg = RealismConfig(
             gain=cfg.gain,
@@ -674,9 +697,14 @@ class xray_simulator:
             blur_sigma_px=cfg.blur_sigma_px,
             normalize_output=False,
             seed=None if base_seed is None else base_seed + seed_offset,
+            scatter_fraction=cfg.scatter_fraction,
+            scatter_sigma_px=(cfg.scatter_sigma_mm / spacing_y, cfg.scatter_sigma_mm / spacing_x),
+            persistence=cfg.persistence,
+            sharpen_amount=cfg.sharpen_amount,
+            sharpen_sigma_px=cfg.sharpen_sigma_px,
         )
 
-        return apply_realism(image, realism_cfg)
+        return apply_realism(image, realism_cfg, state)
 
     def _to_display(self, intensity: np.ndarray) -> np.ndarray:
         """Map rendered intensity to display values using the resolved settings."""

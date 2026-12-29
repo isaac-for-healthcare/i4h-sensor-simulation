@@ -48,9 +48,9 @@ any of these files through `--config`.
 | API | Result and behavior |
 | --- | --- |
 | `SimulatorConfig.from_preset(path)` | Read a UTF-8 `.json`, `.yaml`, or `.yml` file, validate it, fill v1 defaults, and return a `SimulatorConfig`. |
-| `config.save_preset(path)` | Validate the configuration, write all settings including defaults (the optional detector fields only when set), and return an absolute `Path`. |
+| `config.save_preset(path)` | Validate the configuration, write all settings including defaults (the optional detector, scatter, persistence and sharpening fields only when set), and return an absolute `Path`. |
 | `SimulatorConfig.from_dict(data)` | Validate a JSON-compatible dictionary and fill defaults without modifying the input. |
-| `config.to_dict()` | Return a fresh JSON-compatible dictionary with all fields explicit, except `detector.pixel_spacing_y_mm` and `detector.principal_point_px`, which appear only when set; display windows are arrays. |
+| `config.to_dict()` | Return a fresh JSON-compatible dictionary with all fields explicit, except `detector.pixel_spacing_y_mm`, `detector.principal_point_px` and the scatter, persistence and sharpening fields, which appear only when set; display windows are arrays. |
 | `xray_simulator.get_preset_schema()` | Return a fresh dictionary containing the bundled v1 schema, also available in installed wheels. |
 
 Paths accept `str` or `pathlib.Path`. File APIs select JSON or YAML from the
@@ -166,13 +166,15 @@ Physical detector width and height are pixel count multiplied by pixel spacing.
 Rendered arrays have shape `(height_px, width_px)`.
 Saved presets include `pixel_spacing_y_mm` and `principal_point_px` only when they are set,
 so a preset that uses neither still loads on earlier releases; one that sets either needs
-this release or newer.
+this release or newer. The scatter, persistence and sharpening fields of
+`post_processing.realism` follow the same rule: each is saved only when it differs from its default.
 
 ### Post-processing: realism
 
 `post_processing.realism` maps to `RealismSettings`. When enabled, the existing
-pipeline applies gain and bias, clips negative intensity, adds Poisson noise, adds
-Gaussian noise with nonnegative clipping, then applies Gaussian blur. Display
+pipeline adds scatter, applies gain and bias, clips negative intensity, adds Poisson
+noise, adds Gaussian noise with nonnegative clipping, applies Gaussian blur, adds the
+persistence of earlier frames, then sharpens. Display
 mapping follows realism. When disabled, all realism operations are skipped.
 
 | Field | Type / constraint | Default | Meaning |
@@ -184,6 +186,34 @@ mapping follows realism. When disabled, all realism operations are skipped.
 | `gaussian_sigma` | Number ≥ 0 | `0.0` | Additive noise standard deviation in intensity units; zero disables it. |
 | `blur_sigma_px` | Number ≥ 0 | `0.0` | Gaussian blur standard deviation in pixels; zero disables it. |
 | `seed` | Integer ≥ 0 or `null` | `0` | Random seed, or fresh randomness when null. |
+| `scatter_fraction` | 0 ≤ number < 1 | `0.0` | Scatter share of the detected signal, `S / (P + S)`; zero disables scatter. |
+| `scatter_sigma_mm` | Number > 0 | `30.0` | Gaussian standard deviation of the scatter haze, in mm at the detector. |
+| `persistence` | 0 ≤ number < 1 | `0.0` | Share of the previous output kept in each cine or stream frame; zero disables it. |
+| `sharpen_amount` | Number ≥ 0 | `0.0` | Unsharp-mask strength; zero disables sharpening. |
+| `sharpen_sigma_px` | Number > 0 | `1.0` | Gaussian standard deviation of the unsharp mask, in pixels. |
+
+Scatter mixes the primary image `P` with a broad blur of itself,
+`(1 - scatter_fraction) * P + scatter_fraction * blur(P)`. A detail much smaller than
+`scatter_sigma_mm` keeps `1 - scatter_fraction` of its contrast, and shadows of dense
+structures fill in. The total signal level is held constant, as exposure control does, so
+a flat field and the display range do not move. This is an approximation: the haze does
+not depend on patient thickness, beam energy or an antiscatter grid, and the default
+width is illustrative.
+
+Persistence is a recursive temporal filter,
+`out[n] = (1 - persistence) * in[n] + persistence * out[n-1]`, so an object that moved
+away leaves `persistence ** k` of its contrast after `k` frames. It covers both detector
+lag and the temporal noise filter of a fluoroscopy system. The value applies per frame,
+not per second: choose it for the frame rate you simulate. Each `render_cine()` or
+`stream()` call starts clean, and `render_frame()` is a single exposure, so persistence
+does not affect it.
+
+Sharpening adds `sharpen_amount` times the difference between the frame and its blurred
+copy, then clips at zero. It steepens edges, with overshoot beside them, raises noise and
+leaves flat areas unchanged.
+
+Scatter and sharpening need `scipy`, an install requirement of the package; if it cannot
+be imported they raise `ImportError`.
 
 The realism implementation creates a random generator for each frame. Each
 `render_frame()` call uses `seed` itself, so repeated calls with the same seed

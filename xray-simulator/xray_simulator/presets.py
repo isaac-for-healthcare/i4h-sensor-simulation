@@ -167,10 +167,14 @@ def config_to_dict(config: SimulatorConfig) -> dict[str, Any]:
         "preprocessing": preprocessing,
     }
     # Written only when set, so presets that do not use them still load on releases whose
-    # schema predates these keys; loading fills the null defaults back in.
+    # schema predates these keys; loading fills the defaults back in.
     for name in ("pixel_spacing_y_mm", "principal_point_px"):
         if (value := getattr(config.geometry, name)) is not None:
             data["detector"][name] = value
+    realism = cast(dict[str, Any], data["post_processing"])["realism"]
+    for name in ("scatter_fraction", "scatter_sigma_mm", "persistence", "sharpen_amount", "sharpen_sigma_px"):
+        if realism[name] == getattr(RealismSettings, name):
+            del realism[name]
     # Validate direct dataclass instances too, before any file can be overwritten.
     config_from_dict(data)
     return cast(dict[str, Any], json.loads(json.dumps(data, allow_nan=False)))

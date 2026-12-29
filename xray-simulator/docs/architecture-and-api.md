@@ -172,7 +172,7 @@ print(trans.grad)  # ∂L/∂translation
 | `SimulatorConfig` | Top-level config bundling geometry, physics, realism |
 | `CarmGeometry` | C-arm geometry (SDD, SID, detector size, pixel spacing) |
 | `XrayPhysics` | X-ray physics (step size, intensity, normalization) |
-| `RealismSettings` | Post-processing (noise, blur, gain/bias) |
+| `RealismSettings` | Post-processing (scatter, gain/bias, noise, blur, persistence, sharpening) |
 | `OutputSettings` | Output options (save to disk, format, directory) |
 | `MetricsSettings` | Performance tracking options |
 | `PreprocessingSettings` | HU clipping and mapping settings |
@@ -283,6 +283,11 @@ config = SimulatorConfig(
         gaussian_sigma=0.02,            # Gaussian noise sigma
         blur_sigma_px=0.5,              # Gaussian blur sigma in pixels
         seed=0,                         # Random seed for reproducibility
+        scatter_fraction=0.0,           # Scatter share of the signal, S / (P + S) (0=disabled)
+        scatter_sigma_mm=30.0,          # Scatter haze width at the detector (mm)
+        persistence=0.0,                # Share of the previous frame kept, cine/stream (0=disabled)
+        sharpen_amount=0.0,             # Unsharp-mask strength (0=disabled)
+        sharpen_sigma_px=1.0,           # Unsharp-mask width in pixels
     ),
     backend="slang",                    # Rendering backend
 )

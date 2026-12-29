@@ -21,6 +21,7 @@ All configs are frozen dataclasses with sensible defaults for clinical C-arm geo
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -618,6 +619,16 @@ class RealismSettings:
         blur_sigma_px: Gaussian blur sigma in pixels (0 = disabled).
         seed: Random seed for reproducibility (None = random). Cine and stream frames use
             ``seed + frame_idx``; single-frame renders use ``seed``.
+        scatter_fraction: Share of the detected signal that is scatter, S / (P + S), in
+            [0, 1) (0 = disabled). Lowers the contrast of small details by this fraction.
+        scatter_sigma_mm: Gaussian width of the scatter haze in mm at the detector.
+        persistence: Share of the previous output kept in each cine or stream frame, in
+            [0, 1) (0 = disabled). Single-frame renders have no previous frame.
+        sharpen_amount: Unsharp-mask strength (0 = disabled).
+        sharpen_sigma_px: Gaussian width of the unsharp mask in pixels.
+
+    Raises:
+        ValueError: If a scatter, persistence or sharpening value is out of range.
     """
 
     enabled: bool = False
@@ -627,6 +638,22 @@ class RealismSettings:
     gaussian_sigma: float = 0.0
     blur_sigma_px: float = 0.0
     seed: int | None = 0
+    scatter_fraction: float = 0.0
+    scatter_sigma_mm: float = 30.0
+    persistence: float = 0.0
+    sharpen_amount: float = 0.0
+    sharpen_sigma_px: float = 1.0
+
+    def __post_init__(self) -> None:
+        # Written so that NaN fails every check.
+        for name in ("scatter_fraction", "persistence"):
+            if not 0.0 <= getattr(self, name) < 1.0:
+                raise ValueError(f"{name} must be in [0, 1), got {getattr(self, name)}")
+        if not 0.0 <= self.sharpen_amount < math.inf:
+            raise ValueError(f"sharpen_amount must be finite and non-negative, got {self.sharpen_amount}")
+        for name in ("scatter_sigma_mm", "sharpen_sigma_px"):
+            if not 0.0 < getattr(self, name) < math.inf:
+                raise ValueError(f"{name} must be finite and positive, got {getattr(self, name)}")
 
 
 @dataclass(frozen=True)

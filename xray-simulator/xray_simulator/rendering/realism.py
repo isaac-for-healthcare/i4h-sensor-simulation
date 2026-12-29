@@ -53,13 +53,103 @@ class RealismConfig:
     # Randomness
     seed: int | None = 0
 
+    # Scatter, applied before gain: share S / (P + S) of the signal, and its (row, column) width
+    scatter_fraction: float = 0.0
+    scatter_sigma_px: tuple[float, float] = (60.0, 60.0)
 
-def apply_realism(img: np.ndarray, cfg: RealismConfig = RealismConfig()) -> np.ndarray:
-    """Apply Phase-1 realism (scaling/noise/blur) to a single 2D frame."""
+    # Share of the previous output kept in each frame of a sequence, applied after blur
+    persistence: float = 0.0
+
+    # Unsharp mask, applied last
+    sharpen_amount: float = 0.0
+    sharpen_sigma_px: float = 1.0
+
+
+class PersistenceState:
+    """Detector signal carried from one frame of a sequence to the next.
+
+    Use a new instance for every sequence, so that each one starts without a trail.
+    """
+
+    def __init__(self) -> None:
+        self.previous: np.ndarray | None = None
+
+
+def _smooth(img: np.ndarray, sigma: float | tuple[float, float], effect: str) -> np.ndarray:
+    """Gaussian-smooth a frame, holding edge values constant beyond the detector."""
+    try:
+        import scipy.ndimage
+    except ImportError as exc:
+        raise ImportError(f"realism effect {effect!r} requires scipy; install it with: pip install scipy") from exc
+    return np.asarray(scipy.ndimage.gaussian_filter(img, sigma=sigma, mode="nearest"), dtype=np.float32)
+
+
+# Coarse pixels per sigma when a haze is computed on a reduced grid. A sharp edge stays within
+# about 0.1% of the full-resolution Gaussian. Beyond the detector the mean of the outermost
+# block is held, not the outermost pixel, so one odd edge pixel does not tint the border.
+_HAZE_SAMPLES_PER_SIGMA = 8
+
+
+def _haze(img: np.ndarray, sigma_px: tuple[float, float]) -> np.ndarray:
+    """Gaussian-smooth a frame with a broad kernel, on a coarser grid where that loses nothing.
+
+    The full-resolution filter costs time in proportion to sigma, hundreds of milliseconds
+    for a 1024 x 1024 detector.
+    """
+    steps = [max(1, int(sigma / _HAZE_SAMPLES_PER_SIGMA)) for sigma in sigma_px]
+    if steps == [1, 1]:
+        return _smooth(img, sigma_px, "scatter")
+    rows, cols = img.shape
+    padded = np.pad(img, [(0, -size % step) for size, step in zip(img.shape, steps)], mode="edge")
+    blocks = padded.reshape(padded.shape[0] // steps[0], steps[0], padded.shape[1] // steps[1], steps[1])
+    coarse = _smooth(blocks.mean(axis=(1, 3)), (sigma_px[0] / steps[0], sigma_px[1] / steps[1]), "scatter")
+    for axis, (size, step) in enumerate(zip((rows, cols), steps)):
+        # Linear interpolation between block centers, along one axis at a time. The outermost
+        # half block continues the slope beside it.
+        last = coarse.shape[axis] - 1
+        position = (np.arange(size) + 0.5) / step - 0.5
+        low = np.clip(np.floor(position).astype(np.intp), 0, max(last - 1, 0))
+        high = np.minimum(low + 1, last)
+        weight = (position - low).astype(np.float32).reshape((-1, 1) if axis == 0 else (1, -1))
+        coarse = np.take(coarse, low, axis=axis) * (1.0 - weight) + np.take(coarse, high, axis=axis) * weight
+    return coarse
+
+
+def _add_scatter(img: np.ndarray, cfg: RealismConfig) -> np.ndarray:
+    """Replace part of the primary signal by a smooth haze, keeping the total signal level.
+
+    Scatter is modeled as the primary image convolved with a broad kernel. The total is held
+    constant, as exposure control does, so a flat field and the display range stay put while a
+    detail much smaller than the kernel keeps ``1 - scatter_fraction`` of its contrast.
+    """
+    fraction = float(cfg.scatter_fraction)
+    return (1.0 - fraction) * img + fraction * _haze(img, cfg.scatter_sigma_px)
+
+
+def apply_realism(
+    img: np.ndarray,
+    cfg: RealismConfig = RealismConfig(),
+    state: PersistenceState | None = None,
+) -> np.ndarray:
+    """Apply realism effects to a 2D frame.
+
+    The order is scatter, gain/bias, Poisson noise, Gaussian noise, blur, persistence, sharpening.
+
+    Args:
+        img: Non-negative intensity image.
+        cfg: Effects to apply.
+        state: Carries the detector signal between the frames of one sequence and is updated
+            in place. Without it the frame stands alone and ``cfg.persistence`` has no effect.
+
+    Returns:
+        Processed float32 image, in intensity units unless ``cfg.normalize_output`` is set.
+    """
     if img.ndim != 2:
         raise ValueError(f"Expected 2D image; got shape={img.shape}")
 
     out = img.astype(np.float32, copy=True)
+    if float(cfg.scatter_fraction) > 0.0:
+        out = _add_scatter(out, cfg)
     out = out * float(cfg.gain) + float(cfg.bias)
     out = np.clip(out, 0.0, None)
 
@@ -82,6 +172,18 @@ def apply_realism(img: np.ndarray, cfg: RealismConfig = RealismConfig()) -> np.n
         except Exception:
             # Keep it as a soft dependency; blur is optional in Phase-1.
             pass
+
+    if float(cfg.persistence) > 0.0 and state is not None:
+        if state.previous is not None:
+            kept = float(cfg.persistence)
+            out = (1.0 - kept) * out + kept * state.previous
+        # A copy: the caller owns the returned frame and may modify it.
+        state.previous = out.copy()
+
+    if float(cfg.sharpen_amount) > 0.0:
+        # The persistence state stays unsharpened, so overshoot does not build up over frames.
+        detail = out - _smooth(out, float(cfg.sharpen_sigma_px), "sharpening")
+        out = np.clip(out + float(cfg.sharpen_amount) * detail, 0.0, None)
 
     if cfg.normalize_output:
         vmin = float(np.min(out))

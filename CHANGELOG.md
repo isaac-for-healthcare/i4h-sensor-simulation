@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added scatter, persistence and sharpening to the X-ray simulator's realism settings
+  (`post_processing.realism.scatter_fraction`, `scatter_sigma_mm`, `persistence`,
+  `sharpen_amount`, `sharpen_sigma_px`). All are off by default, which leaves images
+  unchanged, and are saved in a preset only when set. Persistence applies to
+  `render_cine()` and `stream()`; each call starts clean
+
 - `CatheterAttenuation.line_integral_batch` integrates many catheters, each along its own projection, in one kernel launch and one upload, for a simulator rendering one frame per environment.
 
 - The ultrasound web example `examples/server.py` now reads its phantom and probes from JSON

@@ -60,6 +60,9 @@ phantom is already labeled LPS.
 | Scaling, windowing, gamma | `post_processing.display.scaling`, `log_window`, `window`, `gamma` |
 | Gain and offset | `post_processing.realism.gain`, `bias` |
 | Noise and detector blur | `post_processing.realism.poisson_photons`, `gaussian_sigma`, `blur_sigma_px`, `seed` |
+| Scatter | `post_processing.realism.scatter_fraction`, `scatter_sigma_mm` |
+| Persistence between frames | `post_processing.realism.persistence` |
+| Sharpening | `post_processing.realism.sharpen_amount`, `sharpen_sigma_px` |
 | Enable intensity effects | `post_processing.realism.enabled` |
 | Incident intensity and sampling | `beam.i0`, `beam.step_mm` |
 | Geometry | `geometry.source_to_detector_mm`, `geometry.source_to_isocenter_mm` |
@@ -67,10 +70,10 @@ phantom is already labeled LPS.
 | HU clipping and transfer function | `preprocessing.clip_hu`, `hu_clip_min`, `hu_clip_max`, `hu_to_mu` |
 | Image format and retained intensity | `output.format`, `output.keep_intensity` |
 
-Set `realism.enabled: true` to apply gain/bias, Poisson noise, Gaussian noise, then
-blur before display mapping. The same explicit enable flag applies in the API
-and launcher. `i0` is an uncalibrated intensity surrogate. Noise and blur expose
-existing approximations; scatter, persistence, sharpening, physical detector ADC
+Set `realism.enabled: true` to apply scatter, gain/bias, Poisson noise, Gaussian noise,
+blur, persistence, then sharpening before display mapping. The same explicit enable flag
+applies in the API and launcher. `i0` is an uncalibrated intensity surrogate. The effects
+are approximations, not a calibrated detector model; physical detector ADC
 and calibrated dose/AEC are not implemented. See the [schema reference](preset-schema.md)
 for all fields, units, defaults, and validation rules.
 
@@ -127,8 +130,9 @@ preset's `save_to_disk` flag. It disables the simulator's automatic frame writer
 to keep a single export path. `run.json` records the effective reusable `preset`,
 input, preprocessing, volume metadata, pose, frame count, and FPS. Calibration
 updates the recorded display window. Fixed seeds reproduce a run while advancing
-per frame; a null seed requests fresh randomness. Independent draws do not model
-temporal detector persistence.
+per frame; a null seed requests fresh randomness. The draws are independent between
+frames. `realism.persistence` then carries part of each frame into the next, starting
+clean at frame 0; since `--frames` repeats one pose, there it averages the noise.
 
 ## Direct Docker usage
 

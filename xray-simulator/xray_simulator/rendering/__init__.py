@@ -33,7 +33,7 @@ from .diffdrr_slang_renderer import (
     SlangDiffDRRRenderer,
     render_diffdrr_slang,
 )
-from .realism import RealismConfig, apply_realism
+from .realism import PersistenceState, RealismConfig, apply_realism
 
 # PyTorch-dependent classes (only available if torch is installed)
 try:
@@ -55,6 +55,7 @@ __all__ = [
     "SlangDiffDRRRenderer",
     "render_diffdrr_slang",
     # Realism post-processing
+    "PersistenceState",
     "RealismConfig",
     "apply_realism",
 ]
