@@ -57,6 +57,10 @@ class RealismConfig:
     scatter_fraction: float = 0.0
     scatter_sigma_px: tuple[float, float] = (60.0, 60.0)
 
+    # Photons at intensity=1 from the tube settings, applied after scatter and before gain: the
+    # detector counts photons before it amplifies, so gain and bias leave the relative noise alone
+    tube_photons: float = 0.0
+
     # Share of the previous output kept in each frame of a sequence, applied after blur
     persistence: float = 0.0
 
@@ -133,7 +137,7 @@ def apply_realism(
 ) -> np.ndarray:
     """Apply realism effects to a 2D frame.
 
-    The order is scatter, gain/bias, Poisson noise, Gaussian noise, blur, persistence, sharpening.
+    The order is scatter, tube photon noise, gain/bias, Poisson noise, Gaussian noise, blur, persistence, sharpening.
 
     Args:
         img: Non-negative intensity image.
@@ -150,10 +154,15 @@ def apply_realism(
     out = img.astype(np.float32, copy=True)
     if float(cfg.scatter_fraction) > 0.0:
         out = _add_scatter(out, cfg)
-    out = out * float(cfg.gain) + float(cfg.bias)
-    out = np.clip(out, 0.0, None)
 
     rng = np.random.default_rng(cfg.seed) if cfg.seed is not None else np.random.default_rng()
+
+    if float(cfg.tube_photons) > 0.0:
+        lam = np.clip(out, 0.0, None) * float(cfg.tube_photons)
+        out = rng.poisson(lam=lam).astype(np.float32) / float(cfg.tube_photons)
+
+    out = out * float(cfg.gain) + float(cfg.bias)
+    out = np.clip(out, 0.0, None)
 
     if float(cfg.poisson_photons) > 0.0:
         lam = np.clip(out, 0.0, None) * float(cfg.poisson_photons)

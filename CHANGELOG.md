@@ -7,6 +7,10 @@
   `sharpen_amount`, `sharpen_sigma_px`). All are off by default, which leaves images
   unchanged, and are saved in a preset only when set. Persistence applies to
   `render_cine()` and `stream()`; each call starts clean
+- Added X-ray tube settings to the X-ray simulator: `beam.kvp`, `beam.mas` and
+  `beam.filtration_mm_al`. With realism enabled they set the quantum noise from the photons
+  that reach each detector pixel, in place of `poisson_photons`. Not set by default, which
+  leaves images unchanged. `kvp` does not change tissue contrast
 
 - `CatheterAttenuation.line_integral_batch` integrates many catheters, each along its own projection, in one kernel launch and one upload, for a simulator rendering one frame per environment.
 

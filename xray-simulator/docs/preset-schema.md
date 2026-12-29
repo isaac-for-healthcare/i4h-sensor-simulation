@@ -133,10 +133,31 @@ this schema. Future incompatible formats must use a new schema version.
 | --- | --- | --- | --- |
 | `i0` | Number > 0 | `1.0` | Unattenuated intensity, in arbitrary intensity units. |
 | `step_mm` | Number > 0 | `0.5` | Ray-marching integration step in millimeters. Smaller steps increase sampling work. |
+| `kvp` | 40 ≤ number ≤ 150, or `null` | `null` | Tube voltage in kV. Set together with `mas`. |
+| `mas` | Number > 0, or `null` | `null` | Tube current-time product of one frame, in mAs. Set together with `kvp`. |
+| `filtration_mm_al` | 0.5 ≤ number ≤ 50 | `2.5` | Total tube filtration, in mm of aluminum. Needs `kvp` and `mas`. |
 
-The current renderer takes an attenuation volume. It does not model tube voltage,
-energy spectra, filtration, or tube current/exposure, so fields such as `kvp` and
-`mas` are rejected. `i0` is not a dose or tube-voltage setting. Volume paths, patient orientation, acquisition poses, and cine timing are supplied
+`kvp`, `mas` and `filtration_mm_al` describe the X-ray tube. With realism enabled, they set
+the quantum noise: the tube spectrum gives the photons that reach each detector pixel with
+nothing in the beam, in proportion to `mas` and to the pixel area, and falling with the
+square of the source-to-detector distance. The volume attenuates that count, and each pixel
+draws from a Poisson distribution. The relative noise therefore follows `1 / sqrt(mas)`.
+Realism that is not enabled skips this noise, and the simulator warns about it. The
+settings replace `poisson_photons`; setting both is an error.
+
+- Brightness does not change: it stays with `i0`, which is not a dose or tube-voltage setting.
+- `kvp` and `filtration_mm_al` change the photon count and the beam quality, not the contrast
+  of tissue, bone or iodine: the attenuation still comes from the HU-to-μ mapping.
+- The tube has a tungsten anode with a 12° angle and constant potential. The central-ray value
+  is used for the whole detector, without heel effect. The detector is ideal: it counts every
+  photon, so real noise is higher at the same `mas`.
+
+`xray_simulator.beam` returns the values behind this: `photons_per_pixel()`,
+`tube_spectrum()` and `half_value_layer_mm_al()`. The half-value layers agree within 5% with
+the ones NIST measured for its M40 to M120 beams (procedure RPD-P-03, version 4.70). The
+absolute photon count comes from the SpekPy model and was not compared with a measurement.
+
+Volume paths, patient orientation, acquisition poses, and cine timing are supplied
 through their existing APIs separately from a configuration preset. HU-to-μ mapping
 is configured by the optional `preprocessing` section.
 
@@ -167,12 +188,12 @@ Rendered arrays have shape `(height_px, width_px)`.
 Saved presets include `pixel_spacing_y_mm` and `principal_point_px` only when they are set,
 so a preset that uses neither still loads on earlier releases; one that sets either needs
 this release or newer. The scatter, persistence and sharpening fields of
-`post_processing.realism` follow the same rule: each is saved only when it differs from its default.
+`post_processing.realism`, and the tube fields of `beam`, follow the same rule: each is saved only when it differs from its default.
 
 ### Post-processing: realism
 
 `post_processing.realism` maps to `RealismSettings`. When enabled, the existing
-pipeline adds scatter, applies gain and bias, clips negative intensity, adds Poisson
+pipeline adds scatter, draws the photon noise of the `beam` tube settings, applies gain and bias, clips negative intensity, adds Poisson
 noise, adds Gaussian noise with nonnegative clipping, applies Gaussian blur, adds the
 persistence of earlier frames, then sharpens. Display
 mapping follows realism. When disabled, all realism operations are skipped.
@@ -182,7 +203,7 @@ mapping follows realism. When disabled, all realism operations are skipped.
 | `enabled` | Boolean | `false` | Enable this stage. |
 | `gain` | Number ≥ 0 | `1.0` | Intensity multiplier. |
 | `bias` | Number | `0.0` | Offset in intensity units. |
-| `poisson_photons` | Number ≥ 0 | `0.0` | Expected photon count at intensity **1**, not at `i0`; zero disables Poisson noise. |
+| `poisson_photons` | Number ≥ 0 | `0.0` | Expected photon count at intensity **1**, not at `i0`; zero disables Poisson noise. Not combinable with `beam.kvp` and `beam.mas`. |
 | `gaussian_sigma` | Number ≥ 0 | `0.0` | Additive noise standard deviation in intensity units; zero disables it. |
 | `blur_sigma_px` | Number ≥ 0 | `0.0` | Gaussian blur standard deviation in pixels; zero disables it. |
 | `seed` | Integer ≥ 0 or `null` | `0` | Random seed, or fresh randomness when null. |

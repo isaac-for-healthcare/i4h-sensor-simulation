@@ -33,13 +33,33 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "default": 1,
-          "description": "Unattenuated intensity in arbitrary intensity units; not tube voltage or dose."
+          "description": "Unattenuated intensity in arbitrary intensity units; not tube voltage or dose, see kvp and mas."
         },
         "step_mm": {
           "type": "number",
           "exclusiveMinimum": 0,
           "default": 0.5,
           "description": "Ray-marching integration step in millimeters."
+        },
+        "kvp": {
+          "type": ["number", "null"],
+          "minimum": 40,
+          "maximum": 150,
+          "default": null,
+          "description": "Tube voltage in kV, set together with mas; null for both leaves the tube out."
+        },
+        "mas": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "default": null,
+          "description": "Tube current-time product of one frame in mAs. Sets the quantum noise when realism is enabled, not the brightness."
+        },
+        "filtration_mm_al": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 50,
+          "default": 2.5,
+          "description": "Total tube filtration in millimeters of aluminum. Needs kvp and mas."
         }
       }
     },
@@ -119,7 +139,7 @@
             "enabled": {
               "type": "boolean",
               "default": false,
-              "description": "Apply scatter, gain/bias, Poisson noise, Gaussian noise, blur, persistence, then sharpening before display mapping."
+              "description": "Apply scatter, tube photon noise, gain/bias, Poisson noise, Gaussian noise, blur, persistence, then sharpening before display mapping."
             },
             "gain": {
               "type": "number",
@@ -136,7 +156,7 @@
               "type": "number",
               "minimum": 0,
               "default": 0,
-              "description": "Expected photons at intensity 1; zero disables Poisson noise."
+              "description": "Expected photons at intensity 1; zero disables Poisson noise. Not combinable with beam.kvp and beam.mas."
             },
             "gaussian_sigma": {
               "type": "number",

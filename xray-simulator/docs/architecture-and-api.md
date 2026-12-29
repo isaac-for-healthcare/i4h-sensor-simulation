@@ -171,7 +171,7 @@ print(trans.grad)  # ∂L/∂translation
 | ----- | ----------- |
 | `SimulatorConfig` | Top-level config bundling geometry, physics, realism |
 | `CarmGeometry` | C-arm geometry (SDD, SID, detector size, pixel spacing) |
-| `XrayPhysics` | X-ray physics (step size, intensity, normalization) |
+| `XrayPhysics` | X-ray physics (step size, intensity, tube voltage, mAs and filtration) |
 | `RealismSettings` | Post-processing (scatter, gain/bias, noise, blur, persistence, sharpening) |
 | `OutputSettings` | Output options (save to disk, format, directory) |
 | `MetricsSettings` | Performance tracking options |
@@ -269,6 +269,9 @@ config = SimulatorConfig(
     physics=XrayPhysics(
         step_mm=0.5,                    # Ray-march step size (smaller = more accurate)
         i0=1.0,                         # Unattenuated intensity
+        kvp=80.0,                       # Tube voltage (kV); None with mas=None = no tube model
+        mas=0.5,                        # Tube current-time product per frame (mAs), sets the noise
+        filtration_mm_al=2.5,           # Total tube filtration (mm Al)
     ),
     display=DisplaySettings(
         polarity="fluoro",              # Dense structures dark, as on a fluoro monitor
@@ -279,7 +282,7 @@ config = SimulatorConfig(
         enabled=True,                   # Enable post-processing
         gain=1.0,                       # Intensity scaling
         bias=0.0,                       # Intensity offset
-        poisson_photons=0.0,            # Poisson noise (0=disabled)
+        poisson_photons=0.0,            # Poisson noise (0=disabled); not with kvp and mas
         gaussian_sigma=0.02,            # Gaussian noise sigma
         blur_sigma_px=0.5,              # Gaussian blur sigma in pixels
         seed=0,                         # Random seed for reproducibility

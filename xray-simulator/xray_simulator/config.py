@@ -165,8 +165,8 @@ class CarmGeometry:
 class XrayPhysics:
     """X-ray physics configuration.
 
-    Controls the physical parameters of the X-ray simulation: ray-marching resolution and
-    incident beam intensity. How the resulting intensity is turned into displayable pixels
+    Controls the physical parameters of the X-ray simulation: ray-marching resolution,
+    incident beam intensity and, optionally, the exposure of the X-ray tube. How the resulting intensity is turned into displayable pixels
     is a separate concern, configured by :class:`DisplaySettings`.
 
     Attributes:
@@ -176,12 +176,42 @@ class XrayPhysics:
             it True selects ``"per_frame"`` scaling and False selects ``"transmission"``.
         invert: Deprecated. Leave as None and use ``DisplaySettings.polarity``; setting it
             True selects ``"diagnostic"`` polarity and False selects ``"fluoro"``.
+        kvp: Tube voltage in kV, from 40 to 150. Set together with ``mas``; None for both
+            leaves the tube out.
+        mas: Tube current-time product of one frame, in mAs. With the tube set and realism
+            enabled, the quantum noise follows from the photons that reach each pixel, see
+            :func:`xray_simulator.beam.photons_per_pixel`. Brightness stays with ``i0``.
+        filtration_mm_al: Total filtration of the tube, in mm of aluminum, from 0.5 to 50.
+
+    ``kvp`` sets the photon count and the beam quality. It does not change the attenuation of
+    the volume, which comes from the HU to μ mapping.
+
+    Raises:
+        ValueError: If a tube setting is out of range or set without the others it needs.
     """
 
     step_mm: float = 0.5
     i0: float = 1.0
     normalize: bool | None = None
     invert: bool | None = None
+    kvp: float | None = None
+    mas: float | None = None
+    filtration_mm_al: float = 2.5
+
+    def __post_init__(self) -> None:
+        if (self.kvp is None) != (self.mas is None):
+            raise ValueError("kvp and mas must be set together")
+        # Written so that NaN fails every check.
+        if not 0.5 <= self.filtration_mm_al <= 50.0:
+            raise ValueError(f"filtration_mm_al must be from 0.5 to 50, got {self.filtration_mm_al}")
+        if self.kvp is None or self.mas is None:
+            if self.filtration_mm_al != XrayPhysics.filtration_mm_al:
+                raise ValueError("filtration_mm_al has no effect without kvp and mas")
+            return
+        if not 40.0 <= self.kvp <= 150.0:
+            raise ValueError(f"kvp must be from 40 to 150, got {self.kvp}")
+        if not 0.0 < self.mas < math.inf:
+            raise ValueError(f"mas must be finite and positive, got {self.mas}")
 
 
 @dataclass(frozen=True)
@@ -614,7 +644,8 @@ class RealismSettings:
         enabled: If True, apply realism effects.
         gain: Linear intensity scaling factor.
         bias: Intensity offset (added after gain).
-        poisson_photons: Photon count for Poisson noise (0 = disabled).
+        poisson_photons: Photon count for Poisson noise (0 = disabled). Cannot be combined with
+            the tube settings ``XrayPhysics.kvp`` and ``mas``, which give the photon count.
         gaussian_sigma: Gaussian noise sigma (0 = disabled).
         blur_sigma_px: Gaussian blur sigma in pixels (0 = disabled).
         seed: Random seed for reproducibility (None = random). Cine and stream frames use
@@ -783,6 +814,10 @@ class SimulatorConfig:
     metrics: MetricsSettings = field(default_factory=MetricsSettings)
     backend: Literal["slang"] = "slang"
     preprocessing: PreprocessingSettings = field(default_factory=PreprocessingSettings)
+
+    def __post_init__(self) -> None:
+        if self.physics.mas is not None and self.realism.poisson_photons > 0.0:
+            raise ValueError("poisson_photons cannot be combined with kvp and mas, which give the photon count")
 
     @classmethod
     def for_appearance(cls, preset: str, **kwargs) -> "SimulatorConfig":

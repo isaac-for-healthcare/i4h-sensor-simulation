@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Iterator, Sequence
 
 import numpy as np
 
+from .beam import photons_per_pixel
 from .config import DisplaySettings, SimulatorConfig, resolve_display_settings
 from .display import apply_display, calibrate_display
 from .geometry import (
@@ -375,6 +376,14 @@ class xray_simulator:
         self._metrics = SimulatorMetrics()
         self._frame_times = deque(maxlen=100)  # Rolling window for FPS
         self._frame_warning_issued = False
+        # Photons at intensity 1 for the quantum noise; 0 without tube settings
+        self._tube_photons = 0.0
+        if self._config.physics.mas is not None:
+            self._tube_photons = photons_per_pixel(self._config.physics, self._config.geometry) / self._config.physics.i0
+            if not self._config.realism.enabled:
+                warnings.warn(
+                    "kvp and mas only set the image noise, which needs realism.enabled=True", UserWarning, stacklevel=2
+                )
 
         # Initialize the renderer
         self._init_renderer()
@@ -702,6 +711,7 @@ class xray_simulator:
             persistence=cfg.persistence,
             sharpen_amount=cfg.sharpen_amount,
             sharpen_sigma_px=cfg.sharpen_sigma_px,
+            tube_photons=self._tube_photons,
         )
 
         return apply_realism(image, realism_cfg, state)
