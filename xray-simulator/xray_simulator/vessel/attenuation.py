@@ -221,7 +221,7 @@ def _frustum_chord(
     radius = wp.vec2(radius_at_origin, radius_rate)
 
     # Most rays miss most segments, so ask first with both planes as far out as they can go.
-    widest = _segment_interval(beam, start_planes, end_planes, -JOINT_BLEND_MM, JOINT_BLEND_MM, radius, cone)
+    widest = _segment_interval(beam, start_planes, end_planes, -2.0 * JOINT_BLEND_MM, 2.0 * JOINT_BLEND_MM, radius, cone)
     if widest[1] <= widest[0]:
         return wp.vec2(0.0, 0.0)
 

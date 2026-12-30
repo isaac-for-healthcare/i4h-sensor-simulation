@@ -24,8 +24,8 @@
 - Fixed `CatheterAttenuation` and `VesselAttenuation` for a detector ray lying in the plane where
   two segments meet: it was counted in both, or through rounding in neither, which drew a line
   twice as dark or missing across a catheter or vessel. It is now split between the two. A ray
-  lying in the plane of a free end sees half the thickness. Only rays within 0.01 mm of such a
-  plane change. Where a catheter bends, the narrow wedge its flat-ended spans leave remains
+  lying in the plane of a free end sees half the thickness, or less where the end segment is
+  shorter than 0.02 mm. Only rays passing a node within 0.01 mm of its plane change. Where a catheter bends, the narrow wedge its flat-ended spans leave remains
 
 - The ultrasound web example `examples/server.py` now reads its phantom and probes from JSON
   files: `--phantom` (objects as OBJ meshes or boxes, built-in materials, initial pose) and
