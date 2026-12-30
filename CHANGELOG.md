@@ -21,6 +21,11 @@
 
 - `CatheterAttenuation.line_integral_batch` integrates many catheters, each along its own projection, in one kernel launch and one upload, for a simulator rendering one frame per environment.
 
+- Fixed `CatheterAttenuation` and `VesselAttenuation` for a detector ray lying in the plane where
+  two segments meet: it was counted in both, or through rounding in neither, which drew a line
+  twice as dark or missing across a catheter or vessel seen side on. It now counts half in each.
+  A ray lying in the plane of a free end now sees half the thickness. Other rays are unchanged
+
 - The ultrasound web example `examples/server.py` now reads its phantom and probes from JSON
   files: `--phantom` (objects as OBJ meshes or boxes, built-in materials, initial pose) and
   `--probes` default to `examples/configs/phantoms/abdomen.json` and

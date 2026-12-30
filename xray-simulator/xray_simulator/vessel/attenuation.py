@@ -54,7 +54,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from ..absorbers._warp import read_out, torch_stream, warp_rays
+from ..absorbers._warp import in_joint_plane, read_out, torch_stream, warp_rays
 from ..absorbers.rays import DetectorRays
 from ..spectral import REFERENCE_ENERGY_KEV, mass_attenuation_cm2_per_g
 from .state import VesselState
@@ -100,7 +100,8 @@ def _frustum_chord(
 
     Returns:
         ``(chord_length, axial_fraction)``, where the fraction is the chord midpoint's position
-        along the segment in ``[0, 1]``. A length of zero means the ray misses.
+        along the segment in ``[0, 1]``. A length of zero means the ray misses. A ray lying in
+        a joint plane is shared with the neighbouring segment, so its length counts half.
     """
     axis_vector = end - start
     length = wp.length(axis_vector)
@@ -135,8 +136,19 @@ def _frustum_chord(
     plane_end = normal_end
     if wp.dot(normal_end, axis) < 0.0:
         plane_end = -normal_end
-    bounds = _clip_halfspace(-shift, span - shift, wp.dot(offset, plane_start), wp.dot(direction, plane_start))
-    bounds = _clip_halfspace(bounds[0], bounds[1], wp.dot(end - local_origin, plane_end), -wp.dot(direction, plane_end))
+    # A ray lying in the joint is on neither side of it, so there the two halve the chord instead.
+    weight = float(1.0)
+    bounds = wp.vec2(-shift, span - shift)
+    if in_joint_plane(offset, direction, plane_start, radius_start):
+        weight -= 0.5
+    else:
+        bounds = _clip_halfspace(bounds[0], bounds[1], wp.dot(offset, plane_start), wp.dot(direction, plane_start))
+    if in_joint_plane(local_origin - end, direction, plane_end, radius_end):
+        weight -= 0.5
+    else:
+        bounds = _clip_halfspace(
+            bounds[0], bounds[1], wp.dot(end - local_origin, plane_end), -wp.dot(direction, plane_end)
+        )
     # A mitred plane leans past its node, far enough in a tight turn that the linear radius can
     # cross zero into the mirror cone on the far side of the apex. Clipping to where the radius
     # is still positive removes that without assuming the plane stays near the end of the axis.
@@ -194,7 +206,7 @@ def _frustum_chord(
     if exit_ <= entry:
         return wp.vec2(0.0, 0.0)
     midpoint_axial = axial_offset + 0.5 * (entry + exit_) * axial_direction
-    return wp.vec2(exit_ - entry, wp.clamp(midpoint_axial / length, 0.0, 1.0))
+    return wp.vec2(weight * (exit_ - entry), wp.clamp(midpoint_axial / length, 0.0, 1.0))
 
 
 @wp.kernel

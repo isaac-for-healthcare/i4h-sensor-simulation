@@ -23,6 +23,31 @@ import warp as wp
 
 from .rays import DetectorRays
 
+# How close to a joint plane a ray must stay to count as lying in it. Far below any span a solver
+# makes, and above what float32 rounds a coordinate to a few hundred millimetres from the origin.
+_JOINT_TOLERANCE_MM = 1.0e-3
+
+
+@wp.func
+def in_joint_plane(offset: wp.vec3, direction: wp.vec3, normal: wp.vec3, radius: float) -> bool:
+    """Whether a ray runs within the plane between two segments for as long as it is inside them.
+
+    Such a ray crosses neither segment's side of the plane, so clipping cannot give it to one of
+    them: both would count it in full. The integrators skip the clip and give each half its chord
+    instead, the mean of the images just either side of the plane. It does not depend on which way
+    a segment is stored, and a ray in the plane of a free end gets half its chord by the same rule.
+
+    Everything here is measured from the node, which both segments share, so they agree.
+
+    Args:
+        offset: Any point of the ray, relative to the node the plane passes through.
+        direction: Unit direction of the ray.
+        normal: Unit normal of the plane, of either sign.
+        radius: Radius at the node.
+    """
+    nearest = offset - direction * wp.dot(offset, direction)
+    return wp.abs(wp.dot(nearest, normal)) + radius * wp.abs(wp.dot(direction, normal)) <= _JOINT_TOLERANCE_MM
+
 
 def warp_rays(rays: DetectorRays) -> tuple[wp.vec3, wp.vec3, wp.vec3, wp.vec3]:
     """Source, first pixel and pixel steps as kernel arguments."""

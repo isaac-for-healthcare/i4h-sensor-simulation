@@ -626,6 +626,48 @@ def test_a_right_angle_joint_clips_both_segments() -> None:
     assert (covered.max() - covered.min() + 1) / MAGNIFICATION == pytest.approx(10.0, abs=2.5)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("angle_deg", [0.0, 17.0, -40.0])
+def test_a_ray_lying_in_a_joint_is_counted_once(angle_deg: float, device: str) -> None:
+    """Whichever way the two edges are stored, and however rounding places the ray about the plane."""
+    wp = pytest.importorskip("warp")
+    from xray_simulator.vessel import VesselAttenuation
+
+    if device == "cuda" and not wp.is_cuda_available():
+        pytest.skip("no CUDA device")
+    # Turned about the row axis and moved off the origin, a node on the central ray keeps its
+    # joint plane on the center column.
+    angle = np.deg2rad(angle_deg)
+    axes = np.array([[np.cos(angle), 0.0, -np.sin(angle)], [0.0, 1.0, 0.0], [np.sin(angle), 0.0, np.cos(angle)]])
+    isocenter = np.array([120.3, -75.7, 210.9])
+    rays = DetectorRays.from_axes(
+        axes,
+        isocenter,
+        source_to_detector_mm=SDD_MM,
+        source_to_isocenter_mm=SID_MM,
+        width=9,
+        height=9,
+        pixel_spacing_mm=PIXEL_MM,
+    )
+    source = np.asarray(rays.source_mm, dtype=np.float64)
+    column = rays.pixel_centers_mm()[:, 4] - source
+    column /= np.linalg.norm(column, axis=1, keepdims=True)
+    across = np.cross(column[0], column[-1])
+    across /= np.linalg.norm(across)
+    middle = source + SID_MM * column[4]
+    points = (middle + np.arange(-6, 7)[:, None] * 1.3 * across).astype(np.float32)
+    miss_mm = np.linalg.norm((middle - source) - (column @ (middle - source))[:, None] * column, axis=1)
+    chord = 2.0 * np.sqrt(9.0 - miss_mm**2)
+
+    forward = np.stack([np.arange(12), np.arange(1, 13)], axis=1)
+    alternating = forward.copy()
+    alternating[::2] = alternating[::2, ::-1]
+    integrator = VesselAttenuation(device=device)
+    for edges in (forward, forward[:, ::-1], alternating):
+        image = integrator.line_integral(_state(points[None], edges, np.full(13, 3.0), np.full(13, 0.05)), rays)[0]
+        np.testing.assert_allclose(image[:, 4], 0.05 * chord, rtol=2e-3)
+
+
 def test_an_edge_that_is_open_in_any_environment_is_integrated() -> None:
     attenuation = _attenuation()
     points = np.array([[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], [[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0]]])

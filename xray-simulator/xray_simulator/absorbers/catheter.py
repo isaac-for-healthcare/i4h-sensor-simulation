@@ -24,8 +24,9 @@ Chords are solved analytically rather than sampled, because a half-millimetre sh
 than a sensible march step and sampling aliases it in and out of view along its length. Spans
 end flat rather than rounded, so consecutive spans meet at a shared plane instead of overlapping:
 solvers place nodes a fraction of a millimetre apart, and rounded ends would have several spans
-claiming the same material. What that leaves unmodelled is a wedge on the outside of each bend,
-roughly the radius times the half-angle, well under a pixel for a catheter.
+claiming the same material. A ray lying in a shared plane counts half in each span. What flat ends
+leave unmodelled is a wedge on the outside of each bend, roughly the radius times the half-angle,
+well under a pixel for a catheter.
 
 Requires ``warp-lang`` (the ``warp`` extra).
 """
@@ -39,7 +40,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from ._warp import read_out, torch_stream, warp_rays
+from ._warp import in_joint_plane, read_out, torch_stream, warp_rays
 from .rays import DetectorRays
 
 # Below this a span carries no geometry: its endpoints coincide and its axis is undefined.
@@ -91,7 +92,10 @@ def _cylinder_chord(
     radius: float,
     span: float,
 ) -> float:
-    """Length of the ray lying inside one span, in the units of the endpoints."""
+    """Length of the ray lying inside one span, in the units of the endpoints.
+
+    A ray lying in an end plane is shared with the neighbouring span, so it counts half.
+    """
     axis = end - start
     length = wp.length(axis)
     chord = float(0.0)
@@ -125,14 +129,26 @@ def _cylinder_chord(
             entry = -1.0e30
             exit_ = 1.0e30
 
-        # Between the two end planes, which is what keeps neighbouring spans from overlapping.
+        # Between the two end planes, which is what keeps neighbouring spans from overlapping. A
+        # ray lying in one of them is not clipped by it but shared between the spans it joins.
+        weight = float(1.0)
         if exit_ > entry:
+            before = -1.0e30
+            after = 1.0e30
+            if in_joint_plane(offset, direction, axis, radius):
+                weight -= 0.5
+            else:
+                before = 0.0
+            if in_joint_plane(local_origin - end, direction, axis, radius):
+                weight -= 0.5
+            else:
+                after = length
             if wp.abs(axial_direction) > 1.0e-12:
-                first = -axial_offset / axial_direction
-                second = (length - axial_offset) / axial_direction
+                first = (before - axial_offset) / axial_direction
+                second = (after - axial_offset) / axial_direction
                 entry = wp.max(entry, wp.min(first, second))
                 exit_ = wp.min(exit_, wp.max(first, second))
-            elif axial_offset < 0.0 or axial_offset > length:
+            elif axial_offset < before or axial_offset > after:
                 exit_ = entry - 1.0
 
         # A cylinder is convex, so this is one contiguous interval; keep the part of it that lies
@@ -140,7 +156,7 @@ def _cylinder_chord(
         entry = wp.max(entry, -shift)
         exit_ = wp.min(exit_, span - shift)
         if exit_ > entry:
-            chord = exit_ - entry
+            chord = weight * (exit_ - entry)
     return chord
 
 
