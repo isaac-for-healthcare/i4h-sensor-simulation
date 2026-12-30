@@ -702,7 +702,11 @@ class xray_simulator:
 
         cfg = self._config.realism
         base_seed = cfg.seed
-        spacing_x, spacing_y = self._config.geometry.pixel_spacing_xy_mm
+        scatter = {}
+        if cfg.scatter_fraction > 0.0:
+            spacing_x, spacing_y = self._config.geometry.pixel_spacing_xy_mm
+            width = (cfg.scatter_sigma_mm / spacing_y, cfg.scatter_sigma_mm / spacing_x)
+            scatter = {"scatter_fraction": cfg.scatter_fraction, "scatter_sigma_px": width}
 
         realism_cfg = RealismConfig(
             gain=cfg.gain,
@@ -712,12 +716,11 @@ class xray_simulator:
             blur_sigma_px=cfg.blur_sigma_px,
             normalize_output=False,
             seed=None if base_seed is None else base_seed + seed_offset,
-            scatter_fraction=cfg.scatter_fraction,
-            scatter_sigma_px=(cfg.scatter_sigma_mm / spacing_y, cfg.scatter_sigma_mm / spacing_x),
             persistence=cfg.persistence,
             sharpen_amount=cfg.sharpen_amount,
             sharpen_sigma_px=cfg.sharpen_sigma_px,
             tube_photons=self._tube_photons,
+            **scatter,
         )
 
         return apply_realism(image, realism_cfg, state)

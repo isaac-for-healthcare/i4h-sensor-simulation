@@ -136,7 +136,7 @@ this schema. Future incompatible formats must use a new schema version.
 | `step_mm` | Number > 0 | `0.5` | Ray-marching integration step in millimeters. Smaller steps increase sampling work. |
 | `kvp` | 40 ≤ number ≤ 150, or `null` | `null` | Tube voltage in kV. Set together with `mas`. |
 | `mas` | Number > 0, or `null` | `null` | Tube current-time product of one frame, in mAs. Set together with `kvp`. |
-| `filtration_mm_al` | 0.5 ≤ number ≤ 50 | `2.5` | Total tube filtration, in mm of aluminum. Needs `kvp` and `mas`. |
+| `filtration_mm_al` | 0.5 ≤ number ≤ 50 | `2.5` | Total tube filtration, in mm of aluminum. A value other than the default needs `kvp` and `mas`. |
 
 `kvp`, `mas` and `filtration_mm_al` describe the X-ray tube. With realism enabled, they set
 the quantum noise: the tube spectrum gives the photons that reach each detector pixel with
@@ -220,7 +220,7 @@ Scatter mixes the primary image `P` with a broad blur of itself,
 `(1 - scatter_fraction) * P + scatter_fraction * blur(P)`. A detail much smaller than
 `scatter_sigma_mm` keeps `1 - scatter_fraction` of its contrast, and shadows of dense
 structures fill in. The fraction holds for the whole frame; in a shadow, where little of
-the primary beam is left, the scatter share is higher. The total signal is held constant,
+the primary beam is left, the scatter share is higher. The total signal is held constant (within 0.2%),
 as exposure control does, so a flat field and the display range do not move. With the tube
 settings, `mas` therefore stands for the exposure of primary and scatter together: raising
 `scatter_fraction` trades primary photons for scattered ones and adds none. The frame is

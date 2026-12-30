@@ -848,7 +848,7 @@ class SimulatorConfig:
         return config_from_dict(data)
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a validated v1 preset with all defaults explicit.
+        """Return a validated v1 preset with defaults explicit, except optional fields not set.
 
         Deprecated physics.normalize/invert flags are resolved into display
         settings, preserving their appearance while emitting the existing warning.
