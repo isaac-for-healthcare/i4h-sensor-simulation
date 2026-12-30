@@ -55,7 +55,7 @@ def make_simulator(monkeypatch, sample_hu_volume, sample_spacing):
     volume = VolumePreprocessor.from_numpy(sample_hu_volume, spacing_zyx_mm=sample_spacing).preprocess()
 
     def make(geometry=None, **realism):
-        config = SimulatorConfig().with_realism(enabled=True, **realism).with_output(keep_intensity=True)
+        config = SimulatorConfig().with_realism(**{"enabled": True, **realism}).with_output(keep_intensity=True)
         return xray_simulator(volume, config.with_geometry(**(geometry or {})))
 
     return make
@@ -117,16 +117,38 @@ def test_scatter_lowers_small_detail_contrast_by_the_scatter_fraction(fraction):
     assert after / before == pytest.approx(1.0 - fraction, abs=1e-3)
 
 
-@pytest.mark.parametrize("sigma", [(60.0, 60.0), (20.0, 75.0), (17.0, 5.0)])
-def test_the_fast_scatter_haze_matches_a_full_resolution_gaussian(sigma):
-    img = np.full((250, 311), 0.9, dtype=np.float32)
+@pytest.mark.parametrize("shape", [(250, 311), (256, 256), (97, 503)])
+@pytest.mark.parametrize("sigma", [(60.0, 60.0), (20.0, 75.0), (17.0, 5.0), (300.0, 40.0)])
+def test_the_fast_scatter_haze_matches_a_full_resolution_gaussian(shape, sigma):
+    img = np.full(shape, 0.9, dtype=np.float32)
     img[:, 140:] = 0.1
     img[60:90, 20:50] = 0.0
+    # Structure at the border, where a partly filled block would show.
+    img[-3:] = 1.0
+    img[:, :2] = 0.0
 
     haze = _haze(img, sigma)
 
     assert haze.shape == img.shape and haze.dtype == np.float32
-    np.testing.assert_allclose(haze, gaussian_filter(img, sigma, mode="nearest"), atol=3e-3)
+    np.testing.assert_allclose(haze, gaussian_filter(img, sigma, mode="reflect"), atol=5e-3)
+
+
+@pytest.mark.parametrize("sigma", [(60.0, 60.0), (20.0, 75.0), (300.0, 40.0)])
+def test_scatter_treats_all_borders_alike_and_keeps_the_total_signal(sigma):
+    img = np.random.default_rng(0).random((250, 311), dtype=np.float32)
+    img[-3:] = 3.0
+    cfg = RealismConfig(scatter_fraction=0.5, scatter_sigma_px=sigma)
+
+    out = apply_realism(img, cfg)
+
+    np.testing.assert_allclose(apply_realism(img[::-1, ::-1], cfg)[::-1, ::-1], out, atol=1e-5)
+    assert out.mean() == pytest.approx(img.mean(), rel=2e-3)
+
+
+def test_a_haze_far_wider_than_the_detector_is_flat_and_cheap():
+    img = edge()
+
+    np.testing.assert_allclose(_haze(img, (2e6, 2e6)), img.mean(), atol=1e-5)
 
 
 def test_scatter_brightens_the_shadow_and_keeps_a_flat_field():
@@ -148,15 +170,26 @@ def test_scatter_is_part_of_the_signal_that_gain_and_noise_act_on():
     np.testing.assert_array_equal(combined, staged)
 
 
-def test_scatter_width_is_set_in_millimeters_per_detector_axis(make_simulator):
-    settings = dict(scatter_fraction=0.5, scatter_sigma_mm=3.0)
-    pose = bar_at(16)[0]
-    raw = make_simulator().render_frame(pose=pose).intensity
-    fine = make_simulator(dict(pixel_spacing_mm=0.5, pixel_spacing_y_mm=1.5), **settings)
+def test_scatter_comes_before_the_clipping_of_gain_and_bias():
+    img = edge(low=0.1, high=0.9)
+    scatter = dict(scatter_fraction=0.4, scatter_sigma_px=(8.0, 8.0))
 
-    expected = apply_realism(raw, RealismConfig(scatter_fraction=0.5, scatter_sigma_px=(2.0, 6.0)))
+    out = apply_realism(img, RealismConfig(bias=-0.3, **scatter))
 
-    np.testing.assert_array_equal(fine.render_frame(pose=pose).intensity, expected)
+    np.testing.assert_allclose(out, np.clip(0.6 * img + 0.4 * _haze(img, (8.0, 8.0)) - 0.3, 0.0, None), atol=1e-6)
+
+
+def test_scatter_width_is_set_in_millimeters_per_detector_axis(make_simulator, monkeypatch):
+    # Structure along both axes, so that a wrong width on either one shows.
+    image = np.linspace(0.2, 1.0, SHAPE[0] * SHAPE[1], dtype=np.float32).reshape(SHAPE) ** 2
+    image[10, 16] = 0.0
+    pitch = dict(pixel_spacing_mm=0.5, pixel_spacing_y_mm=1.5)
+    simulator = make_simulator(pitch, scatter_fraction=0.5, scatter_sigma_mm=3.0)
+    monkeypatch.setattr(simulator._renderer, "render", lambda rotation, translation: image, raising=False)
+
+    expected = apply_realism(image, RealismConfig(scatter_fraction=0.5, scatter_sigma_px=(2.0, 6.0)))
+
+    np.testing.assert_array_equal(simulator.render_frame().intensity, expected)
 
 
 # --- persistence ------------------------------------------------------------------------------
@@ -178,10 +211,28 @@ def test_every_sequence_starts_clean_and_interleaved_streams_do_not_mix(make_sim
     path = bar_at(4, 20, 8)
     first = simulator.render_cine(path, progress=False).to_numpy()
 
+    reverse = simulator.render_cine(path[::-1], progress=False).to_numpy()
     pairs = list(zip(simulator.stream(iter(path)), simulator.stream(iter(path[::-1]))))
 
     np.testing.assert_array_equal(simulator.render_cine(path, progress=False).to_numpy(), first)
     np.testing.assert_array_equal([a.image for a, _ in pairs], first)
+    np.testing.assert_array_equal([b.image for _, b in pairs], reverse)
+
+
+def test_a_failed_frame_or_another_detector_size_does_not_change_the_trail(monkeypatch):
+    state = PersistenceState()
+    apply_realism(edge(), RealismConfig(persistence=0.5), state)
+    before = state.previous.copy()
+
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "scipy", None)
+        patch.setitem(sys.modules, "scipy.ndimage", None)
+        with pytest.raises(ImportError):
+            apply_realism(edge() * 0.5, RealismConfig(persistence=0.5, sharpen_amount=1.0), state)
+    with pytest.raises(ValueError, match="persistence state"):
+        apply_realism(np.ones((1, 64), np.float32), RealismConfig(persistence=0.5), state)
+
+    np.testing.assert_array_equal(state.previous, before)
 
 
 def test_persistence_does_not_touch_single_frames_or_frame_zero(make_simulator):
@@ -230,9 +281,13 @@ def test_sharpening_steepens_edges_and_leaves_flat_areas_alone():
 
 
 def test_sharpening_never_returns_negative_intensity():
-    out = apply_realism(edge(low=0.0, high=1.0), RealismConfig(sharpen_amount=5.0))
+    img = edge(low=0.05, high=1.0)
+    unclipped = img + 5.0 * (img - gaussian_filter(img, 1.0, mode="nearest"))
+    assert unclipped.min() < 0.0
 
-    assert out.min() == 0.0
+    out = apply_realism(img, RealismConfig(sharpen_amount=5.0))
+
+    np.testing.assert_allclose(out, np.clip(unclipped, 0.0, None), atol=1e-5)
 
 
 def test_the_trail_is_not_sharpened_twice(make_simulator):
@@ -246,6 +301,12 @@ def test_the_trail_is_not_sharpened_twice(make_simulator):
 
 
 # --- failures and presets ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("effect", ["scatter_fraction", "persistence", "sharpen_amount"])
+def test_an_effect_without_realism_warns(make_simulator, effect):
+    with pytest.warns(UserWarning, match=f"{effect}.*realism.enabled"):
+        make_simulator(enabled=False, **{effect: 0.5})
 
 
 @pytest.mark.parametrize("effect", ["scatter_fraction", "sharpen_amount"])

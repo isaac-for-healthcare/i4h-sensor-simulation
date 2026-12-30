@@ -385,6 +385,12 @@ class xray_simulator:
                     "kvp and mas only set the image noise, which needs realism.enabled=True", UserWarning, stacklevel=2
                 )
 
+        realism = self._config.realism
+        if not realism.enabled:
+            unused = [name for name in ("scatter_fraction", "persistence", "sharpen_amount") if getattr(realism, name) > 0]
+            if unused:
+                warnings.warn(f"{', '.join(unused)}: no effect without realism.enabled=True", UserWarning, stacklevel=2)
+
         # Initialize the renderer
         self._init_renderer()
 

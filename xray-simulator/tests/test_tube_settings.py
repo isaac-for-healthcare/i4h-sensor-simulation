@@ -29,7 +29,7 @@ from xray_simulator import (
     get_preset_schema,
     xray_simulator,
 )
-from xray_simulator.beam import half_value_layer_mm_al, photons_per_pixel, tube_spectrum
+from xray_simulator.beam import _table, half_value_layer_mm_al, photons_per_pixel, tube_spectrum
 from xray_simulator.rendering.realism import RealismConfig, apply_realism
 
 TUBE = {"kvp": 80.0, "mas": 0.01}
@@ -82,6 +82,12 @@ def test_half_value_layer_agrees_with_nist_measurements(kvp, filter_mm, measured
 def test_one_half_value_layer_of_aluminum_halves_the_kerma_and_hardens_the_beam():
     first = half_value_layer_mm_al(80, 2.5)
 
+    # Kerma from its definition, energy fluence times the energy absorption of air.
+    absorption = _table()["muen_over_rho_air_cm2_per_g"]
+    before, behind = [
+        (np.prod([*tube_spectrum(80, mm)], axis=0) * absorption).sum() for mm in (2.5, 2.5 + first)
+    ]
+    assert behind / before == pytest.approx(0.5, rel=1e-6)
     assert half_value_layer_mm_al(80, 2.5 + first) > first
     assert half_value_layer_mm_al(100, 2.5) > first
 
@@ -171,6 +177,34 @@ def test_scattered_photons_are_counted_too():
 
     assert out.std() == pytest.approx(0.01, rel=0.03)
 
+    # A shadow that lets nothing through is filled by half of the mean signal around it: each
+    # pixel there counts the scattered photons, with their Poisson noise.
+    img = np.ones((400, 400), np.float32)
+    img[:, 180:220] = 0.0
+    cfg = RealismConfig(scatter_fraction=0.5, scatter_sigma_px=(1e6, 1e6))
+    shadow = apply_realism(img, replace(cfg, tube_photons=10_000))[:, 180:220]
+    level = 0.5 * img.mean()
+    assert shadow.mean() == pytest.approx(level, rel=0.005)
+    assert shadow.std() == pytest.approx(np.sqrt(level / 10_000), rel=0.03)
+
+
+def test_few_photons_are_counted_one_by_one():
+    out = apply_realism(np.ones((400, 400), np.float32), RealismConfig(tube_photons=2.0))
+
+    np.testing.assert_array_equal(out * 2.0, np.round(out * 2.0))
+    assert (out == 0.0).mean() == pytest.approx(np.exp(-2.0), rel=0.03)
+
+
+def test_two_photon_counts_are_rejected_in_the_realism_config_too():
+    with pytest.raises(ValueError, match="only one"):
+        RealismConfig(tube_photons=1000.0, poisson_photons=1000.0)
+
+
+@pytest.mark.parametrize("mas", [1e12, 1e308])
+def test_an_exposure_beyond_the_noise_generator_is_rejected(mas):
+    with pytest.raises(ValueError, match="mas"):
+        photons_per_pixel(XrayPhysics(kvp=80.0, mas=mas), CarmGeometry())
+
 
 def test_every_frame_of_a_sequence_draws_its_own_noise_and_repeats_under_a_seed(make_simulator):
     simulator = make_simulator(**TUBE)
@@ -222,6 +256,7 @@ NAN = float("nan")
     INVALID
     + [
         ({"kvp": NAN, "mas": 1.0}, "kvp"),
+        ({"kvp": 80.0, "mas": 1.0, "i0": 0.0}, "i0"),
         ({"kvp": 80.0, "mas": NAN}, "mas"),
         ({"kvp": 80.0, "mas": float("inf")}, "mas"),
         ({"kvp": 80.0, "mas": 1.0, "filtration_mm_al": NAN}, "filtration_mm_al"),

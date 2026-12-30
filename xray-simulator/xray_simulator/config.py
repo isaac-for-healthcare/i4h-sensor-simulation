@@ -212,6 +212,8 @@ class XrayPhysics:
             raise ValueError(f"kvp must be from 40 to 150, got {self.kvp}")
         if not 0.0 < self.mas < math.inf:
             raise ValueError(f"mas must be finite and positive, got {self.mas}")
+        if not 0.0 < self.i0 < math.inf:
+            raise ValueError(f"i0 must be finite and positive with kvp and mas, got {self.i0}")
 
 
 @dataclass(frozen=True)
@@ -650,10 +652,11 @@ class RealismSettings:
         blur_sigma_px: Gaussian blur sigma in pixels (0 = disabled).
         seed: Random seed for reproducibility (None = random). Cine and stream frames use
             ``seed + frame_idx``; single-frame renders use ``seed``.
-        scatter_fraction: Share of the detected signal that is scatter, S / (P + S), in
-            [0, 1) (0 = disabled). Lowers the contrast of small details by this fraction.
+        scatter_fraction: Share of the detected signal of the whole frame that is scatter,
+            S / (P + S), in [0, 1) (0 = disabled). Lowers the contrast of small details by
+            this fraction.
         scatter_sigma_mm: Gaussian width of the scatter haze in mm at the detector.
-        persistence: Share of the previous output kept in each cine or stream frame, in
+        persistence: Share of the previous frame, before sharpening, kept in each cine or stream frame, in
             [0, 1) (0 = disabled). Single-frame renders have no previous frame.
         sharpen_amount: Unsharp-mask strength (0 = disabled).
         sharpen_sigma_px: Gaussian width of the unsharp mask in pixels.

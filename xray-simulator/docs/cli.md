@@ -91,7 +91,7 @@ The launcher accepts only the configuration path and run-specific inputs/actions
 | `--rotation-deg RX RY RZ` | Raw Euler rotation (ZXY convention), mutually exclusive with `--view`; defaults to zero. |
 | `--translation-mm X Y Z` | Isocenter displacement from volume center. |
 | `--frames N`, `--fps RATE` | Repeat the pose; FPS is sequence metadata, not exposure or pacing. |
-| `--calibrate-display LOW HIGH` | Fit and freeze a log window using these first-view percentiles; default is no calibration. |
+| `--calibrate-display LOW HIGH` | Fit and freeze a log window using these first-view percentiles, measured before realism effects; default is no calibration. |
 | `--dryrun` / `--dry-run` | Validate and print the resolved plan. |
 
 Paths, including a relative `output.output_dir`, are interpreted from the process

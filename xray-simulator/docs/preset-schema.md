@@ -48,9 +48,9 @@ any of these files through `--config`.
 | API | Result and behavior |
 | --- | --- |
 | `SimulatorConfig.from_preset(path)` | Read a UTF-8 `.json`, `.yaml`, or `.yml` file, validate it, fill v1 defaults, and return a `SimulatorConfig`. |
-| `config.save_preset(path)` | Validate the configuration, write all settings including defaults (the optional detector, scatter, persistence and sharpening fields only when set), and return an absolute `Path`. |
+| `config.save_preset(path)` | Validate the configuration, write all settings including defaults (the optional detector, tube, scatter, persistence and sharpening fields only when set), and return an absolute `Path`. |
 | `SimulatorConfig.from_dict(data)` | Validate a JSON-compatible dictionary and fill defaults without modifying the input. |
-| `config.to_dict()` | Return a fresh JSON-compatible dictionary with all fields explicit, except `detector.pixel_spacing_y_mm`, `detector.principal_point_px` and the scatter, persistence and sharpening fields, which appear only when set; display windows are arrays. |
+| `config.to_dict()` | Return a fresh JSON-compatible dictionary with all fields explicit, except `detector.pixel_spacing_y_mm`, `detector.principal_point_px` and the tube, scatter, persistence and sharpening fields, which appear only when set; display windows are arrays. |
 | `xray_simulator.get_preset_schema()` | Return a fresh dictionary containing the bundled v1 schema, also available in installed wheels. |
 
 Paths accept `str` or `pathlib.Path`. File APIs select JSON or YAML from the
@@ -105,7 +105,8 @@ API fills their defaults from the versioned schema. This is a complete minimal p
 
 Its configuration matches `SimulatorConfig()` today. The schema stores the v1
 defaults explicitly so loading v1 documents does not depend on future dataclass
-defaults. Saving always expands defaults. Unknown keys are rejected at every
+defaults. Saving expands defaults, except for the newer fields listed under
+[Detector](#detector), which are saved only when set. Unknown keys are rejected at every
 level, including keys for settings the current renderer does not implement.
 
 All numbers must be finite. Booleans do not count as numbers or integers, and
@@ -142,10 +143,12 @@ the quantum noise: the tube spectrum gives the photons that reach each detector 
 nothing in the beam, in proportion to `mas` and to the pixel area, and falling with the
 square of the source-to-detector distance. The volume attenuates that count, and each pixel
 draws from a Poisson distribution. The relative noise therefore follows `1 / sqrt(mas)`.
-Realism that is not enabled skips this noise, and the simulator warns about it. The
+Realism that is not enabled skips this noise, and the simulator warns about it, as it does for
+the scatter, persistence and sharpening settings. The
 settings replace `poisson_photons`; setting both is an error.
 
-- Brightness does not change: it stays with `i0`, which is not a dose or tube-voltage setting.
+- The mean intensity does not change: it stays with `i0`, which is not a dose or tube-voltage
+  setting. At very low counts the display range can clip the noise, which shifts the displayed mean.
 - `kvp` and `filtration_mm_al` change the photon count and the beam quality, not the contrast
   of tissue, bone or iodine: the attenuation still comes from the HU-to-μ mapping.
 - The tube has a tungsten anode with a 12° angle and constant potential. The central-ray value
@@ -207,22 +210,26 @@ mapping follows realism. When disabled, all realism operations are skipped.
 | `gaussian_sigma` | Number ≥ 0 | `0.0` | Additive noise standard deviation in intensity units; zero disables it. |
 | `blur_sigma_px` | Number ≥ 0 | `0.0` | Gaussian blur standard deviation in pixels; zero disables it. |
 | `seed` | Integer ≥ 0 or `null` | `0` | Random seed, or fresh randomness when null. |
-| `scatter_fraction` | 0 ≤ number < 1 | `0.0` | Scatter share of the detected signal, `S / (P + S)`; zero disables scatter. |
+| `scatter_fraction` | 0 ≤ number < 1 | `0.0` | Scatter share `S / (P + S)` of the signal of the whole frame; zero disables scatter. |
 | `scatter_sigma_mm` | Number > 0 | `30.0` | Gaussian standard deviation of the scatter haze, in mm at the detector. |
-| `persistence` | 0 ≤ number < 1 | `0.0` | Share of the previous output kept in each cine or stream frame; zero disables it. |
+| `persistence` | 0 ≤ number < 1 | `0.0` | Share of the previous frame, before sharpening, kept in each cine or stream frame; zero disables it. |
 | `sharpen_amount` | Number ≥ 0 | `0.0` | Unsharp-mask strength; zero disables sharpening. |
 | `sharpen_sigma_px` | Number > 0 | `1.0` | Gaussian standard deviation of the unsharp mask, in pixels. |
 
 Scatter mixes the primary image `P` with a broad blur of itself,
 `(1 - scatter_fraction) * P + scatter_fraction * blur(P)`. A detail much smaller than
 `scatter_sigma_mm` keeps `1 - scatter_fraction` of its contrast, and shadows of dense
-structures fill in. The total signal level is held constant, as exposure control does, so
-a flat field and the display range do not move. This is an approximation: the haze does
+structures fill in. The fraction holds for the whole frame; in a shadow, where little of
+the primary beam is left, the scatter share is higher. The total signal is held constant,
+as exposure control does, so a flat field and the display range do not move. With the tube
+settings, `mas` therefore stands for the exposure of primary and scatter together: raising
+`scatter_fraction` trades primary photons for scattered ones and adds none. The frame is
+mirrored at the detector border. This is an approximation: the haze does
 not depend on patient thickness, beam energy or an antiscatter grid, and the default
 width is illustrative.
 
 Persistence is a recursive temporal filter,
-`out[n] = (1 - persistence) * in[n] + persistence * out[n-1]`, so an object that moved
+`out[n] = (1 - persistence) * in[n] + persistence * out[n-1]`, on the detector signal before sharpening, so an object that moved
 away leaves `persistence ** k` of its contrast after `k` frames. It covers both detector
 lag and the temporal noise filter of a fluoroscopy system. The value applies per frame,
 not per second: choose it for the frame rate you simulate. Each `render_cine()` or
@@ -241,7 +248,7 @@ The realism implementation creates a random generator for each frame. Each
 repeat the noise realization. `render_cine()`, `stream()` and the launcher draw
 frame `i` of a sequence with `seed + i`, starting again at frame 0 on each call,
 so a fixed seed reproduces the complete sequence while giving its frames
-independent draws.
+independent draws. With `persistence` set, the frames themselves are correlated.
 
 Because frame `i` uses `seed + i`, runs whose seeds differ by less than their
 frame count share noise draws at an offset: frame 1 with seed 10 matches frame 0

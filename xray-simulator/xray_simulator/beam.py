@@ -29,6 +29,9 @@ import numpy as np
 
 from .config import CarmGeometry, XrayPhysics
 
+# Far above any exposure, and safely inside the 64-bit counts of the Poisson generator.
+_MAX_PHOTONS = 1e15
+
 
 @lru_cache(maxsize=1)
 def _table() -> dict[str, np.ndarray]:
@@ -71,14 +74,18 @@ def photons_per_pixel(physics: XrayPhysics, geometry: CarmGeometry) -> float:
     leaves out the heel effect and the longer path to the detector corners.
 
     Raises:
-        ValueError: If ``physics`` has no tube settings.
+        ValueError: If ``physics`` has no tube settings, or ``mas`` gives more photons than the
+            noise generator can count.
     """
     if physics.kvp is None or physics.mas is None:
         raise ValueError("photons_per_pixel needs the tube settings kvp and mas")
     _, photons = tube_spectrum(physics.kvp, physics.filtration_mm_al)
     spacing_x, spacing_y = geometry.pixel_spacing_xy_mm
     pixel_cm2 = spacing_x * spacing_y / 100.0
-    return float(photons.sum() * physics.mas * (1000.0 / geometry.source_to_detector_mm) ** 2 * pixel_cm2)
+    per_mas = float(photons.sum() * (1000.0 / geometry.source_to_detector_mm) ** 2 * pixel_cm2)
+    if not physics.mas * per_mas <= _MAX_PHOTONS:
+        raise ValueError(f"mas={physics.mas:g} gives more than {_MAX_PHOTONS:g} photons per pixel, too many to simulate")
+    return physics.mas * per_mas
 
 
 def half_value_layer_mm_al(kvp: float, filtration_mm_al: float) -> float:
