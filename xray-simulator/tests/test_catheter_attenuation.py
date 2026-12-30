@@ -389,6 +389,26 @@ def test_a_ray_in_the_joint_of_shaft_and_marker_sees_half_of_each() -> None:
     np.testing.assert_allclose(parts["tungsten"][:, 4], 1.5 * chord, rtol=0.03)
 
 
+@pytest.mark.parametrize(("offset_mm", "share"), [(-0.0025, 0.25), (0.0, 0.5), (0.0025, 0.75), (0.02, 1.0), (-0.02, 0.0)])
+def test_the_shaft_hands_over_to_the_marker_gradually(offset_mm: float, share: float) -> None:
+    """The marker starts at x = 0; the central ray passes ``offset_mm`` past that joint."""
+    points = _straight_catheter(-20.0, 20.0, 41)
+    points[:, 0] -= offset_mm
+    rays = DetectorRays.from_axes(
+        np.eye(3),
+        np.zeros(3),
+        source_to_detector_mm=SDD_MM,
+        source_to_isocenter_mm=SID_MM,
+        width=1,
+        height=1,
+        pixel_spacing_mm=PIXEL_MM,
+    )
+    compositor = CatheterAttenuation(CatheterMaterial(0.8, 3.0, tip_length_mm=20.0), device="cpu")
+    parts = compositor.attenuation_by_material(points, 1.0, rays)
+    assert parts["tungsten"][0, 0] == pytest.approx(3.0 * 2.0 * share, abs=0.02)
+    assert parts["nitinol"][0, 0] == pytest.approx(0.8 * 2.0 * (1.0 - share), abs=0.02)
+
+
 def test_a_ray_in_the_plane_of_a_free_end_sees_half_the_shaft() -> None:
     points, rays, miss_mm = _catheter_across_the_center_column(5, 0.5)
     chord = 2.0 * np.sqrt(1.0 - miss_mm**2)

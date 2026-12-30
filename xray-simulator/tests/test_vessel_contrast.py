@@ -683,12 +683,12 @@ def _ray_through(point: np.ndarray, direction: np.ndarray) -> DetectorRays:
 
 
 def test_a_ray_in_a_joint_of_a_turning_tapering_vessel_sees_the_mean_of_its_sides() -> None:
-    """The mitred plane leans, the radius and contrast vary, and the ray lies in the plane."""
+    """The mitred plane leans, the radius and contrast vary, and the ray lies in the plane or near it."""
     rng = np.random.default_rng(5)
     integrator = _attenuation()
     edges = np.stack([np.arange(12), np.arange(1, 13)], axis=1)
     edges[::3] = edges[::3, ::-1]
-    for _ in range(60):
+    for tilt in np.tile([0.0, 0.0, 0.002, -0.01, 0.05], 16):
         heading, points = rng.normal(size=3), [rng.uniform(-150.0, 150.0, 3)]
         for _ in range(12):
             heading /= np.linalg.norm(heading)
@@ -700,6 +700,7 @@ def test_a_ray_in_a_joint_of_a_turning_tapering_vessel_sees_the_mean_of_its_side
         normal = before / np.linalg.norm(before) + after / np.linalg.norm(after)
         normal /= np.linalg.norm(normal)
         direction = np.cross(normal, rng.normal(size=3))
+        direction = direction / np.linalg.norm(direction) + tilt * normal
         direction /= np.linalg.norm(direction)
         rays = _ray_through(points[6] + rng.uniform(-2.0, 2.0) * np.cross(direction, normal), direction)
 
@@ -708,6 +709,20 @@ def test_a_ray_in_a_joint_of_a_turning_tapering_vessel_sees_the_mean_of_its_side
             for shift in (-0.03, 0.0, 0.03)
         )
         assert inside == pytest.approx(0.5 * (below + above), rel=0.03)
+
+
+def test_a_ray_in_the_joint_of_a_steeply_tapering_turn_keeps_its_whole_chord() -> None:
+    # The lumen widens by 0.8 mm per mm away from the joint, so the ray stays inside far past it:
+    # within the cone while |radial| <= 1 + 0.8 * axial, that is y from -1 / 1.27 up to the wide end.
+    points = [[[-4.2, 4.0, 0.0], [0.0, 0.0, 0.0], [4.2, 4.0, 0.0]]]
+    state = _state(points, [[0, 1], [1, 2]], [5.64, 1.0, 5.64], [1.0] * 3)
+    rays = _ray_through(np.zeros(3), np.array([0.0, 1.0, 0.0]))
+    axis = np.array([4.2, 4.0]) / 5.8
+    first = -1.0 / (axis[0] + 0.8 * axis[1])
+    last = 5.8 / axis[1]
+    # Clear of the end planes the chord must not depend on which side of the joint the ray is.
+    image = _attenuation().line_integral(state, rays)[0, 0, 0]
+    assert image == pytest.approx(min(last, 1.0 / max(axis[0] - 0.8 * axis[1], 1e-9)) - first, rel=0.02)
 
 
 def test_a_ray_in_the_plane_of_a_vessels_free_end_sees_half_the_lumen() -> None:

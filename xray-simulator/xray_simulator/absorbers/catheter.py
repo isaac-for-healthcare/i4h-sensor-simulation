@@ -40,7 +40,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from ._warp import joint_share, read_out, torch_stream, warp_rays
+from ._warp import joint_cut, read_out, soften_joint, torch_stream, warp_rays
 from .rays import DetectorRays
 
 # Below this a span carries no geometry: its endpoints coincide and its axis is undefined.
@@ -84,6 +84,30 @@ class CatheterMaterial:
 
 
 @wp.func
+def _clipped_chord(
+    radial: wp.vec2, beam: wp.vec2, axial_offset: float, axial_direction: float, low: float, high: float
+) -> float:
+    """Length of the ray within the radius, on the beam, and between two planes across the axis."""
+    entry = radial[0]
+    exit_ = radial[1]
+    if exit_ > entry:
+        if wp.abs(axial_direction) > 1.0e-12:
+            first = (low - axial_offset) / axial_direction
+            second = (high - axial_offset) / axial_direction
+            entry = wp.max(entry, wp.min(first, second))
+            exit_ = wp.min(exit_, wp.max(first, second))
+        elif axial_offset < low or axial_offset > high:
+            exit_ = entry - 1.0
+    # A cylinder is convex, so this is one contiguous interval; keep the part of it that lies
+    # on the beam between the source and the detector.
+    entry = wp.max(entry, beam[0])
+    exit_ = wp.min(exit_, beam[1])
+    if exit_ > entry:
+        return exit_ - entry
+    return 0.0
+
+
+@wp.func
 def _cylinder_chord(
     origin: wp.vec3,
     direction: wp.vec3,
@@ -94,71 +118,53 @@ def _cylinder_chord(
 ) -> float:
     """Length of the ray lying inside one span, in the units of the endpoints.
 
-    A ray lying in an end plane is shared with the neighbouring span, so each counts part of it.
+    A ray lying in an end plane is shared with the neighbouring span; see :func:`soften_joint`.
     """
     axis = end - start
     length = wp.length(axis)
+    if length <= _MIN_SEGMENT_MM:
+        return 0.0
+    axis = axis / length
+    # Re-origin at the ray's closest approach to the span: from the source, hundreds of
+    # millimetres out, float32 loses a sub-millimetre radius in the squared offset. Chords
+    # are differences of the ray parameter, so only the beam limits need shifting back.
+    shift = wp.dot(0.5 * (start + end) - origin, direction)
+    local_origin = origin + direction * shift
+    offset = local_origin - start
+    axial_direction = wp.dot(direction, axis)
+    axial_offset = wp.dot(offset, axis)
+    radial_direction = direction - axis * axial_direction
+    radial_offset = offset - axis * axial_offset
+
+    # Within `radius` of the axis, from the quadratic in the plane normal to it.
+    quadratic = wp.dot(radial_direction, radial_direction)
+    radial = wp.dot(radial_offset, radial_offset) - radius * radius
+    entry = float(0.0)
+    exit_ = float(-1.0)
+    if quadratic > 1.0e-12:
+        linear = 2.0 * wp.dot(radial_direction, radial_offset)
+        discriminant = linear * linear - 4.0 * quadratic * radial
+        if discriminant > 0.0:
+            root = wp.sqrt(discriminant)
+            entry = (-linear - root) / (2.0 * quadratic)
+            exit_ = (-linear + root) / (2.0 * quadratic)
+    elif radial < 0.0:
+        # The ray runs along the axis inside the shaft, so only the end planes bound it.
+        entry = -1.0e30
+        exit_ = 1.0e30
+    if exit_ <= entry:
+        return 0.0
+
+    # Between the two end planes, which is what keeps neighbouring spans from overlapping.
+    interval = wp.vec2(entry, exit_)
+    beam = wp.vec2(-shift, span - shift)
+    start_joint = soften_joint(origin, direction, start, axis, radius)
+    end_joint = soften_joint(origin, direction, end, -axis, radius)
     chord = float(0.0)
-    if length > _MIN_SEGMENT_MM:
-        axis = axis / length
-        # Re-origin at the ray's closest approach to the span: from the source, hundreds of
-        # millimetres out, float32 loses a sub-millimetre radius in the squared offset. Chords
-        # are differences of the ray parameter, so only the beam limits need shifting back.
-        shift = wp.dot(0.5 * (start + end) - origin, direction)
-        local_origin = origin + direction * shift
-        offset = local_origin - start
-        axial_direction = wp.dot(direction, axis)
-        axial_offset = wp.dot(offset, axis)
-        radial_direction = direction - axis * axial_direction
-        radial_offset = offset - axis * axial_offset
-
-        # Within `radius` of the axis, from the quadratic in the plane normal to it.
-        quadratic = wp.dot(radial_direction, radial_direction)
-        radial = wp.dot(radial_offset, radial_offset) - radius * radius
-        entry = float(0.0)
-        exit_ = float(-1.0)
-        if quadratic > 1.0e-12:
-            linear = 2.0 * wp.dot(radial_direction, radial_offset)
-            discriminant = linear * linear - 4.0 * quadratic * radial
-            if discriminant > 0.0:
-                root = wp.sqrt(discriminant)
-                entry = (-linear - root) / (2.0 * quadratic)
-                exit_ = (-linear + root) / (2.0 * quadratic)
-        elif radial < 0.0:
-            # The ray runs along the axis inside the shaft, so only the end planes bound it.
-            entry = -1.0e30
-            exit_ = 1.0e30
-
-        # Between the two end planes, which is what keeps neighbouring spans from overlapping. A
-        # ray lying in one of them is not clipped by it but shared between the spans it joins.
-        weight = float(1.0)
-        if exit_ > entry:
-            before = -1.0e30
-            after = 1.0e30
-            share_start = joint_share(origin, direction, start, axis, axis, radius)
-            if share_start < 0.0:
-                before = 0.0
-            else:
-                weight -= 1.0 - share_start
-            share_end = joint_share(origin, direction, end, -axis, axis, radius)
-            if share_end < 0.0:
-                after = length
-            else:
-                weight -= 1.0 - share_end
-            if wp.abs(axial_direction) > 1.0e-12:
-                first = (before - axial_offset) / axial_direction
-                second = (after - axial_offset) / axial_direction
-                entry = wp.max(entry, wp.min(first, second))
-                exit_ = wp.min(exit_, wp.max(first, second))
-            elif axial_offset < before or axial_offset > after:
-                exit_ = entry - 1.0
-
-        # A cylinder is convex, so this is one contiguous interval; keep the part of it that lies
-        # on the beam between the source and the detector.
-        entry = wp.max(entry, -shift)
-        exit_ = wp.min(exit_, span - shift)
-        if exit_ > entry:
-            chord = wp.max(weight, 0.0) * (exit_ - entry)
+    for index in range(3):
+        cut = joint_cut(index, start_joint, end_joint)
+        if cut[0] > 0.0:
+            chord += cut[0] * _clipped_chord(interval, beam, axial_offset, axial_direction, cut[1], length + cut[2])
     return chord
 
 
