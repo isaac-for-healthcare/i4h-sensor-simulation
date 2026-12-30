@@ -15,6 +15,7 @@
 
 """Energy-dependent attenuation, absorbers in a frame, and automatic exposure control."""
 
+import sys
 from dataclasses import replace
 
 import numpy as np
@@ -23,7 +24,7 @@ from xray_simulator import CarmGeometry, Pose, SimulatorConfig, VolumePreprocess
 from xray_simulator import simulator as simulator_module
 from xray_simulator import xray_simulator
 from xray_simulator.absorbers import DetectorRays
-from xray_simulator.beam import photons_per_pixel_per_mas, tube_spectrum
+from xray_simulator.beam import automatic_exposure_mas, photons_per_pixel_per_mas, tube_spectrum
 from xray_simulator.config import HU_TO_MU_PRESETS, PHYSICAL, PreprocessingSettings
 from xray_simulator.rendering.realism import RealismConfig
 from xray_simulator.spectral import (
@@ -138,18 +139,41 @@ def test_mass_attenuation_rejects_what_the_tables_do_not_hold():
 # --- reduced spectrum -------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("filtration", [0.5, 2.5, 10.0])
+@pytest.mark.parametrize("filtration", [0.5, 2.5, 10.0, 50.0])
 @pytest.mark.parametrize("kvp", [40.0, 72.5, 100.0, 150.0])
 def test_reduced_spectrum_agrees_with_the_full_spectrum(kvp, filtration):
-    materials = tuple(sorted(MATERIALS))
-    energies, weights = reduced_spectrum(kvp, filtration, materials)
-    assert weights.sum() == pytest.approx(1.0) and (weights > 0).all() and len(energies) <= 40
+    energies, weights = reduced_spectrum(kvp, filtration)
+    assert weights.sum() == pytest.approx(1.0) and (weights > 0).all() and len(energies) <= 25
 
     rng = np.random.default_rng(5)  # not the paths it was fitted to
-    for _ in range(40):
-        paths = dict(zip(materials, rng.random(5) * [2.0, 1.5, 1.0, 8.0, 1.5]))
-        reduced = float(spectral_transmission({name: np.array([v]) for name, v in paths.items()}, kvp, filtration)[0])
-        assert reduced == pytest.approx(full_spectrum_transmission(paths, kvp, filtration), rel=0.01)
+    for longest in ([4.0, 3.0, 2.0, 1.5, 2.0], [16.0, 9.0, 13.0, 4.0, 9.0]):  # the second goes beyond the fit
+        for _ in range(40):
+            paths = dict(zip(MATERIALS, rng.random(5) * longest))
+            got = float(spectral_transmission({name: np.array([v]) for name, v in paths.items()}, kvp, filtration)[0])
+            assert got == pytest.approx(full_spectrum_transmission(paths, kvp, filtration), rel=0.005)
+
+
+def test_reduced_spectrum_falls_back_to_the_full_one(monkeypatch):
+    def fail(system, target):
+        raise RuntimeError("Maximum number of iterations reached.")
+
+    monkeypatch.setattr("scipy.optimize.nnls", fail)
+    energies, weights = reduced_spectrum.__wrapped__(80.0, 2.5)
+    full, photons = tube_spectrum(80.0, 2.5)
+
+    np.testing.assert_array_equal(energies, full[photons > 0])
+    np.testing.assert_allclose(weights, photons[photons > 0] / photons.sum())
+
+
+def test_reduced_spectrum_names_the_missing_package(monkeypatch):
+    monkeypatch.setitem(sys.modules, "scipy.optimize", None)
+    with pytest.raises(ImportError, match="energy_dependent requires scipy"):
+        reduced_spectrum.__wrapped__(80.0, 2.5)
+
+
+def test_the_cached_spectrum_cannot_be_changed():
+    with pytest.raises(ValueError, match="read-only"):
+        reduced_spectrum(80.0, 2.5)[1][:] = 0.0
 
 
 # --- volume split -----------------------------------------------------------------------------
@@ -163,7 +187,8 @@ def test_split_adds_up_to_the_volume_and_follows_the_anchors():
     np.testing.assert_allclose(soft_tissue + bone, volume.mu_volume, rtol=1e-6, atol=1e-9)
     assert (soft_tissue >= 0).all() and (bone >= 0).all()
     np.testing.assert_allclose(bone[0, 0, :3], 0.0, atol=1e-8)
-    assert soft_tissue[0, 0, 3] > 0 and bone[0, 0, 3] > 0
+    # Half way between the anchors: half of each.
+    assert (soft_tissue[0, 0, 3], bone[0, 0, 3]) == pytest.approx((MU_WATER / 2, MU_BONE / 2), rel=1e-5)
     np.testing.assert_allclose(soft_tissue[0, 0, 4:], 0.0, atol=1e-6)
 
 
@@ -199,6 +224,26 @@ def test_a_beam_of_60_kev_photons_gives_the_ordinary_image(make_simulator, monke
     spectral = make_simulator(**ENERGY).render_frame(absorbers=slabs)
 
     np.testing.assert_allclose(spectral.intensity, ordinary.intensity, rtol=1e-5)
+
+
+@pytest.mark.parametrize("filtration, contrast", [(0.5, 0.4235), (50.0, 0.3108)])
+def test_filtration_hardens_the_beam_in_a_frame(make_simulator, filtration, contrast):
+    water, bone = halves(make_simulator(filtration_mm_al=filtration, **ENERGY).render_frame().intensity)
+
+    assert 1 - bone / water == pytest.approx(contrast, abs=0.005)
+
+
+def test_contrast_leaves_the_pixels_it_does_not_cover_alone(make_simulator):
+    class Half(Slab):
+        def line_integral(self, rays, *, as_torch=False):
+            return super().line_integral(rays) * (np.arange(rays.width) < 5)
+
+    simulator = make_simulator(**ENERGY)
+    without = simulator.render_frame().intensity
+    with_iodine = simulator.render_frame(absorbers=[Half("iodine", 0.5)]).intensity
+
+    np.testing.assert_array_equal(with_iodine[:, 5:], without[:, 5:])
+    assert (with_iodine[:, :5] < 0.9 * without[:, :5]).all()
 
 
 def test_open_beam_stays_at_i0_and_mas_does_not_change_the_brightness(make_simulator):
@@ -284,6 +329,21 @@ def test_each_frame_of_a_sequence_gets_its_own_absorbers(make_simulator):
         np.testing.assert_allclose([image[0, 0] / images[0][0, 0] for image in images], np.exp([0, -1, -1.5]), rtol=1e-5)
 
 
+def test_sequences_and_single_frames_agree_with_energy_dependence(make_simulator):
+    simulator = make_simulator(realism={"persistence": 0.5}, **ENERGY)
+    per_frame = [[], [Slab("iodine", 1.0)], []]
+    single = [make_simulator(**ENERGY).render_frame(absorbers=extra).intensity for extra in per_frame]
+    expected = [single[0]]
+    for image in single[1:]:
+        expected.append(0.5 * image + 0.5 * expected[-1])
+
+    for _ in range(2):  # the second sequence starts clean
+        cine = simulator.render_cine([Pose()] * 3, progress=False, absorbers=per_frame)
+        stream = simulator.stream(iter([Pose()] * 3), absorbers=per_frame)
+        for frames in (cine, stream):
+            np.testing.assert_allclose([frame.intensity for frame in frames], expected, rtol=1e-5)
+
+
 def test_a_sequence_needs_absorbers_for_every_pose(make_simulator):
     simulator = make_simulator()
     with pytest.raises(ValueError, match="one entry per pose, got 1 for 2 poses"):
@@ -297,6 +357,19 @@ def test_an_absorber_without_materials_is_refused_only_with_energy_dependence(ma
     make_simulator().render_frame(absorbers=[plain])
     with pytest.raises(TypeError, match="attenuation_by_material"):
         make_simulator(**ENERGY).render_frame(absorbers=[plain])
+
+
+@pytest.mark.parametrize("beam", [{}, ENERGY])
+@pytest.mark.parametrize(
+    "result, match", [(np.zeros((1, SHAPE[1])), "one value per pixel"), (np.full(SHAPE, np.nan), "not finite")]
+)
+def test_a_malformed_absorber_is_refused(make_simulator, beam, result, match):
+    absorber = Slab("iodine", 1.0)
+    absorber.line_integral = lambda rays, as_torch=False: result.astype(np.float32)
+    # Outside the energy model a wrong shape can still broadcast to the detector.
+    if beam or np.isnan(result).any():
+        with pytest.raises(ValueError, match=match):
+            make_simulator(**beam).render_frame(absorbers=[absorber])
 
 
 @pytest.mark.parametrize("beam", [{}, ENERGY])
@@ -323,25 +396,37 @@ def test_catheter_and_vessel_name_their_materials():
         (0, 0, 0), (0, 0, 0), (0, 0, 0), source_to_detector_mm=1000, source_to_isocenter_mm=500, width=41, height=41,
         pixel_spacing_mm=2.0,
     )  # fmt: skip
-    points = np.stack([np.linspace(-30, 30, 61), np.zeros(61), np.zeros(61)], axis=1).astype(np.float32)
+    # Off the pixel grid, so that no ray lies in the plane where two segments meet.
+    points = np.stack([np.linspace(-29.7, 30.3, 61), np.zeros(61), np.zeros(61)], axis=1).astype(np.float32)
     catheter = PosedCatheter(CatheterAttenuation(CatheterMaterial(), device="cpu"), points / 2, 2.0)
     parts = catheter.attenuation_by_material(rays)
     assert set(parts) == {"nitinol", "tungsten"}
     assert all(part.max() > 0 for part in parts.values())
     np.testing.assert_allclose(sum(parts.values()), catheter.line_integral(rays), atol=1e-4)
+    # 3 per mm in the marker and 0.8 per mm in the shaft, over a diameter of 4 mm.
+    assert (parts["tungsten"].max(), parts["nitinol"].max()) == pytest.approx((12.0, 3.2), rel=0.01)
 
     # 60 mg I/mL is 0.06 g/cm^3 times 7.579 cm^2/g, beyond the end of the HU curve or not.
     mu = np.full((40, 40, 40), MU_WATER, np.float32)
     affine = np.diag([2.0, 2.0, 2.0, 1.0])
     affine[:3, 3] = -39.0
-    # Off the pixel grid, so that no ray lies in the plane where two segments meet.
-    nodes = points[10:50] + np.float32([0.3, 0.0, 0.0])
-    tree = VesselTree(nodes, np.stack([np.arange(39), np.arange(1, 40)], axis=1), np.full(40, 5.0, np.float32))
+    tree = VesselTree(points[10:50], np.stack([np.arange(39), np.arange(1, 40)], axis=1), np.full(40, 5.0, np.float32))
     vessel = VesselContrast(mu, affine, tree, HuToMu.from_mapping(PHYSICAL), device="cpu")
     for concentration in (60.0, 300.0):
         state = vessel.state(concentration_mg_per_ml=np.full(40, concentration))
         path = vessel.absorber(state).attenuation_by_material(rays)["iodine"]
         assert path[0, 20, 20] == pytest.approx(concentration * 1e-4 * 7.579 * 10.0, rel=0.01)
+        if concentration == 60.0:  # the HU curve gives a little less, as the documentation says
+            assert vessel.line_integral(state, rays)[0, 20, 20] / path[0, 20, 20] == pytest.approx(0.88, abs=0.01)
+
+    # The state keeps its own copy, as the transport model reuses its array.
+    moving = np.full(40, 60.0)
+    state = vessel.state(concentration_mg_per_ml=moving)
+    moving[:] = 0.0
+    assert vessel.absorber(state).attenuation_by_material(rays)["iodine"].max() > 0.4
+    # At rest only the attenuation of the scan is known, and it counts as iodine.
+    rest = vessel.absorber()
+    np.testing.assert_array_equal(rest.attenuation_by_material(rays)["iodine"], rest.line_integral(rays))
 
 
 # --- automatic exposure control ---------------------------------------------------------------
@@ -384,11 +469,28 @@ def test_exposure_control_measures_the_tissue_in_the_center(make_simulator):
         assert simulator.render_frame().mas == pytest.approx(100.0 / (per_mas * level), rel=1e-3)
 
 
+def test_exposure_control_averages_the_central_fifth_only():
+    config = XrayPhysics(**aec(100.0))
+    for size in (20, 21, 23):
+        geometry = CarmGeometry(detector_height_px=size, detector_width_px=size)
+        margin = 2 * size // 5
+        image = np.full((size, size), 0.5)
+        image[margin : size - margin, margin : size - margin] = 0.1
+        image[size // 2, size // 2] = 0.995  # open beam
+        expected = 100.0 / (photons_per_pixel_per_mas(config, geometry) * 0.1)
+        assert automatic_exposure_mas(image, config, geometry) == pytest.approx(expected)
+        image[margin, margin] = 0.985  # just enough in the beam to count
+        exposure = automatic_exposure_mas(image, config, geometry)
+        assert exposure < 0.99 * expected
+        assert exposure == pytest.approx(automatic_exposure_mas(image[::-1, ::-1], config, geometry))
+
+
 def test_exposure_control_ignores_the_scatter(make_simulator):
     plain, scattered = (
-        make_simulator(realism=realism, **aec(100.0)).render_frame().mas for realism in ({}, {"scatter_fraction": 0.5})
+        make_simulator(realism=realism, **aec(1e6)).render_frame() for realism in ({}, {"scatter_fraction": 0.5})
     )
-    assert plain == scattered
+    assert plain.mas == scattered.mas
+    assert np.subtract(*halves(plain.intensity)) > 1.5 * np.subtract(*halves(scattered.intensity))
 
 
 def test_each_frame_of_a_sequence_has_its_own_exposure(make_simulator):
@@ -435,13 +537,14 @@ def test_an_uncountable_maximum_exposure_is_rejected_at_once(make_simulator):
         make_simulator(realism={}, **aec(10.0, limit=1e30))
 
 
-@pytest.mark.parametrize("beam", [ENERGY, aec(50.0, limit=2.0), aec(50.0, limit=2.0, energy_dependent=True)])
-def test_presets_keep_the_new_settings(tmp_path, beam):
+@pytest.mark.parametrize("extension", ["json", "yaml"])
+@pytest.mark.parametrize("beam", [ENERGY, {**ENERGY, "mas": 0.5}, aec(50.0, limit=2.0), aec(50.0, limit=2.0, energy_dependent=True)])
+def test_presets_keep_the_new_settings(tmp_path, beam, extension):
     config = SimulatorConfig(physics=XrayPhysics(**beam))
-    saved = config.save_preset(tmp_path / "preset.json")
+    saved = config.save_preset(tmp_path / f"preset.{extension}")
 
     assert SimulatorConfig.from_preset(saved) == config
-    assert {name for name in config.to_dict()["beam"] if name.startswith(("aec", "energy"))} == set(beam) - {"kvp"}
+    assert {name for name in config.to_dict()["beam"] if name.startswith(("aec", "energy"))} == set(beam) - {"kvp", "mas"}
 
 
 def test_settings_left_off_change_nothing(make_simulator, monkeypatch):
@@ -464,7 +567,9 @@ def test_gpu_split_render_matches_the_ordinary_one(monkeypatch):
     try:
         expected = xray_simulator(volume, ordinary).render_frame(pose=Pose.ap()).intensity
     except RuntimeError as error:
-        pytest.skip(f"no GPU renderer: {error}")
+        if "Failed to create device" not in str(error):
+            raise
+        pytest.skip("no GPU")
     monkeypatch.setattr("xray_simulator.spectral.reduced_spectrum", lambda *_: (np.array([60.0]), np.array([1.0])))
     spectral = replace(ordinary, physics=replace(ordinary.physics, **ENERGY))
     intensity = xray_simulator(volume, spectral).render_frame(pose=Pose.ap()).intensity

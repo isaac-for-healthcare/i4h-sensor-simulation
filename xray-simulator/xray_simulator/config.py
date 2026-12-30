@@ -239,7 +239,7 @@ class XrayPhysics:
             if value is not None and not 0.0 < value < math.inf:
                 raise ValueError(f"{name} must be finite and positive, got {value}")
         if not 0.0 < self.i0 < math.inf:
-            raise ValueError(f"i0 must be finite and positive with kvp and mas, got {self.i0}")
+            raise ValueError(f"i0 must be finite and positive with kvp, got {self.i0}")
 
 
 @dataclass(frozen=True)

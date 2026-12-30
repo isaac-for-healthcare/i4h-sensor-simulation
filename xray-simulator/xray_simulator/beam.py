@@ -100,7 +100,7 @@ def photons_per_pixel(physics: XrayPhysics, geometry: CarmGeometry) -> float:
         raise ValueError("photons_per_pixel needs the tube settings kvp and mas")
     per_mas = photons_per_pixel_per_mas(physics, geometry)
     if not physics.mas * per_mas <= _MAX_PHOTONS:
-        raise ValueError(f"mas={physics.mas:g} gives more than {_MAX_PHOTONS:g} photons per pixel, too many to simulate")
+        raise ValueError(f"an exposure of {physics.mas:g} mAs gives more than {_MAX_PHOTONS:g} photons per pixel, too many to simulate")
     return physics.mas * per_mas
 
 
@@ -123,7 +123,8 @@ def automatic_exposure_mas(transmission: np.ndarray, physics: XrayPhysics, geome
     """Return the mAs the exposure control picks for a frame.
 
     It aims at ``aec_target_photons`` per pixel, on average over the tissue in the central
-    fifth of the detector's width and height. Pixels with nothing in the beam do not count. If
+    fifth of the detector's width and height. Contrast and devices there count as tissue; pixels
+    with nothing in the beam do not. If
     the center holds no tissue, all tissue in the frame counts, and without any tissue the open
     beam does. The result never exceeds ``aec_max_mas``.
 
@@ -135,8 +136,9 @@ def automatic_exposure_mas(transmission: np.ndarray, physics: XrayPhysics, geome
     if physics.aec_target_photons is None or physics.aec_max_mas is None:
         raise ValueError("automatic_exposure_mas needs aec_target_photons and aec_max_mas")
     rows, cols = transmission.shape
-    center = transmission[2 * rows // 5 : max(3 * rows // 5, 2 * rows // 5 + 1)]
-    center = center[:, 2 * cols // 5 : max(3 * cols // 5, 2 * cols // 5 + 1)]
+    # The same margin on both sides, so that a mirrored frame gets the same exposure.
+    top, left = 2 * rows // 5, 2 * cols // 5
+    center = transmission[top : rows - top, left : cols - left]
     level = 1.0
     for area in (center, transmission):
         tissue = area[area < _OPEN_BEAM]

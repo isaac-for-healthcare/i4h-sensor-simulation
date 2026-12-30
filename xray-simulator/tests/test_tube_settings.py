@@ -202,7 +202,7 @@ def test_two_photon_counts_are_rejected_in_the_realism_config_too():
 
 @pytest.mark.parametrize("mas", [1e12, 1e308])
 def test_an_exposure_beyond_the_noise_generator_is_rejected(mas):
-    with pytest.raises(ValueError, match="mas"):
+    with pytest.raises(ValueError, match="too many to simulate"):
         photons_per_pixel(XrayPhysics(kvp=80.0, mas=mas), CarmGeometry())
 
 

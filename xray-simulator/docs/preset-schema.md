@@ -150,8 +150,8 @@ Realism that is not enabled skips this noise, and the simulator warns about it, 
 the scatter, persistence and sharpening settings. The
 settings replace `poisson_photons`; setting both is an error.
 
-- The mean intensity does not change: it stays with `i0`, which is not a dose or tube-voltage
-  setting. At very low counts the display range can clip the noise, which shifts the displayed mean.
+- Without `energy_dependent` the mean intensity does not change: it stays with `i0`, which is not
+  a dose or tube-voltage setting. At very low counts the display range can clip the noise, which shifts the displayed mean.
 - Without `energy_dependent`, `kvp` and `filtration_mm_al` change the photon count and the beam
   quality, not the contrast of tissue, bone or iodine: the attenuation comes from the HU-to-μ
   mapping alone.
@@ -180,21 +180,25 @@ cortical bone in 200 mm of water has this contrast behind 2.5 mm of aluminum:
   0 HU, a mixture up to 1500 HU, bone above. Soft tissue attenuates like water of the same
   density. Iodine or metal inside the scan cannot be told apart from bone and counts as bone; add
   them as [absorbers](../README.md#extra-absorbers-and-vessel-contrast) instead, which name their
-  material.
+  material. A catheter is nitinol with a tungsten marker.
 - Every material keeps its attenuation at 60 keV, the energy of the `physical` curve. The
-  spectrum is reduced to a few energies that reproduce its transmission within 0.2% on the paths
-  they are fitted to.
+  spectrum is reduced to a few energies that reproduce its transmission within 0.5%; paths longer
+  than about 68 cm of soft tissue use the full spectrum.
+- The iodine of a `VesselContrast` follows from its concentration in mg/mL. Without
+  `energy_dependent` it comes from the HU-to-μ curve, which at 60 mg/mL gives about 12% less
+  attenuation at 60 keV.
 - Open beam stays at `i0`: `kvp` and `mas` change contrast and noise, not the brightness of air.
 - A frame renders the volume twice, once per tissue, and sums the spectrum on the CPU, so it
   takes longer. `render_batch`, tensors and gradients are not supported; `simulator.renderer`
   raises an error.
-- `mas` may stay `null`, which gives an image without quantum noise.
+- `mas` may stay `null`, which leaves out the noise of the tube settings.
 
 #### Automatic exposure control
 
 `aec_target_photons` and `aec_max_mas` replace a fixed `mas`. Each frame gets the mAs at which
 that many photons per pixel, on average, pass the tissue in the central fifth of the detector's
-width and height. Pixels that transmit 99% or more are open beam and do not count. If the center
+width and height. Pixels that transmit 99% or more are open beam and do not count;
+contrast and devices count as tissue. If the center
 holds no tissue, all tissue in the frame counts. The exposure stops at `aec_max_mas`, where a
 thick patient gets a noisier image. `Frame.mas` holds the exposure used. It is chosen for each
 frame alone, from the primary signal before scatter, and does not change `kvp`. It works with and

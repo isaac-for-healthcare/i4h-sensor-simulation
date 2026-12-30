@@ -518,7 +518,7 @@ class xray_simulator:
         physics = self._config.physics
         if not physics.energy_dependent:
             image = self._renderer.render(pose.rotation, pose.translation)
-            return image if rays is None else self._single_frame(composite(image, absorbers, rays)).astype(np.float32)
+            return image if rays is None else self._detector_image(composite(image, absorbers, rays)).astype(np.float32)
 
         paths = {}
         for name, renderer in self._material_renderers.items():
@@ -531,16 +531,21 @@ class xray_simulator:
                     "give it an attenuation_by_material(rays) method"
                 )
             for name, path in absorber.attenuation_by_material(rays).items():
-                paths[name] = paths.get(name, 0.0) + self._single_frame(path)
+                paths[name] = paths.get(name, 0.0) + self._detector_image(path)
         return physics.i0 * spectral_transmission(paths, physics.kvp, physics.filtration_mm_al)
 
-    @staticmethod
-    def _single_frame(image: np.ndarray) -> np.ndarray:
-        """Drop the environment axis of a vessel, which must hold one environment."""
+    def _detector_image(self, image: np.ndarray) -> np.ndarray:
+        """Check what absorbers returned and drop the environment axis of a vessel."""
+        geometry = self._config.geometry
+        shape = (geometry.detector_height_px, geometry.detector_width_px)
         if image.ndim == 3:
             if image.shape[0] != 1:
                 raise ValueError(f"an absorber of a frame must hold one environment, got {image.shape[0]}")
             image = image[0]
+        if image.shape != shape:
+            raise ValueError(f"an absorber must return one value per pixel, {shape}, got {image.shape}")
+        if not np.isfinite(image).all():
+            raise ValueError("an absorber returned a value that is not finite")
         return image
 
     def _exposure_mas(self, intensity: np.ndarray) -> float | None:
@@ -889,7 +894,8 @@ class xray_simulator:
         The useful attenuation range depends on patient size and μ scaling, so a fixed
         default window is either flat or clipped for any given study. This renders one frame,
         measures the range, and stores the result, which every subsequent frame then reuses —
-        stable brightness without per-frame normalization.
+        stable brightness without per-frame normalization. Absorbers are not part of that frame;
+        leave room for them with ``percentiles`` or set the window yourself.
 
         Args:
             pose: Pose to measure from. Defaults to an AP view, which sees the most tissue.

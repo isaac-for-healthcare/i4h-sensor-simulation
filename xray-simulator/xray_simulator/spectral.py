@@ -48,9 +48,10 @@ _COMPOSITION = {
 }
 MATERIALS = tuple(_COMPOSITION)
 
-# Longest path of each material that the reduced spectrum is fitted for, as line integral at
-# 60 keV: about 60 cm of soft tissue and 13 cm of bone.
-_FIT_RANGE = {"soft_tissue": 12.0, "bone": 8.0, "iodine": 5.0, "nitinol": 3.0, "tungsten": 8.0}
+# Longest path of each material that the reduced spectrum is fitted for, and of all together, as
+# line integrals at 60 keV. 14 is about 68 cm of soft tissue. Longer paths use every energy.
+_FIT_RANGE = {"soft_tissue": 14.0, "bone": 8.0, "iodine": 12.0, "nitinol": 3.0, "tungsten": 8.0}
+_FIT_TOTAL = 14.0
 _FIT_TOLERANCE = 2e-3
 
 
@@ -115,50 +116,82 @@ def split_soft_tissue_and_bone(volume: PreprocessedVolume) -> tuple[np.ndarray, 
     return soft_tissue, (mu - soft_tissue).astype(np.float32)
 
 
+def _full_spectrum(kvp: float, filtration_mm_al: float) -> tuple[np.ndarray, np.ndarray]:
+    """Return the energies of the tube spectrum and their share of the photons."""
+    energies, photons = tube_spectrum(kvp, filtration_mm_al)
+    energies, photons = energies[photons > 0], photons[photons > 0]
+    return energies, photons / photons.sum()
+
+
 @lru_cache(maxsize=32)
-def reduced_spectrum(
-    kvp: float, filtration_mm_al: float, materials: tuple[str, ...]
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return a few energies that stand for the whole spectrum behind the given materials.
+def reduced_spectrum(kvp: float, filtration_mm_al: float) -> tuple[np.ndarray, np.ndarray]:
+    """Return a few energies that stand for the whole spectrum behind any of the materials.
 
     Summing over every 1 keV bin costs too much per frame. This picks bins one by one, each
     time the one that explains most of what is still missing, and fits positive weights until
-    the transmission of the full spectrum is met within 0.2% on a set of sample paths.
+    the transmission of the full spectrum is met within 0.2% on a set of sample paths. The
+    choice does not depend on what is in the frame, so contrast that enters the beam leaves
+    the pixels it does not cover unchanged.
 
     Returns:
-        Energies in keV and their weights, which sum to 1.
-    """
-    from scipy.optimize import nnls
+        Energies in keV and their weights, which sum to 1. Read-only.
 
-    energies, photons = tube_spectrum(kvp, filtration_mm_al)
-    energies, photons = energies[photons > 0], photons[photons > 0]
-    photons = photons / photons.sum()
-    ratios = np.array([_relative_attenuation(name, energies) for name in materials])
-    limits = np.array([_FIT_RANGE[name] for name in materials])
+    Raises:
+        ImportError: If scipy is missing.
+    """
+    try:
+        from scipy.optimize import nnls
+    except ImportError as exc:
+        raise ImportError("energy_dependent requires scipy; install it with: pip install scipy") from exc
+
+    energies, photons = _full_spectrum(kvp, filtration_mm_al)
+    ratios = np.array([_relative_attenuation(name, energies) for name in MATERIALS])
+    limits = np.array([_FIT_RANGE[name] for name in MATERIALS])
 
     rng = np.random.default_rng(0)
     # Thin paths matter most; a path may also miss a material.
-    paths = rng.random((2000, len(materials))) ** 2 * limits * (rng.random((2000, len(materials))) < 0.7)
-    paths = paths[paths.sum(axis=1) <= 14.0]
+    shape = (2000, len(MATERIALS))
+    paths = rng.random(shape) ** 2 * limits * (rng.random(shape) < 0.7)
+    paths = paths[paths.sum(axis=1) <= _FIT_TOTAL]
     transmission = np.exp(-paths @ ratios)
-    # Relative errors, and one strong row for the weights to sum to 1.
+    # Relative to the full spectrum, with one strong row for the weights to sum to 1.
     system = np.vstack([transmission / (transmission @ photons)[:, None], np.full(energies.size, 30.0)])
     target = np.append(np.ones(len(paths)), 30.0)
     size = np.linalg.norm(system, axis=0)
     chosen: list[int] = []
-    weights = np.empty(0)
+    weights = photons
     missing = target
-    while np.abs(missing[:-1]).max() > _FIT_TOLERANCE:
-        if len(chosen) == min(40, energies.size):
-            return energies, photons
+    # Ends after every bin at the latest, with the full spectrum. A bin that gets no weight stays
+    # a candidate, or it would be picked again and again.
+    while len(chosen) < energies.size and np.abs(missing).max() > _FIT_TOLERANCE:
         gain = system.T @ missing / size
         gain[chosen] = -np.inf
         chosen.append(int(gain.argmax()))
-        weights, _ = nnls(system[:, chosen], target)
-        chosen = [index for index, weight in zip(chosen, weights) if weight > 0.0]
-        weights = weights[weights > 0.0]
+        try:
+            weights, _ = nnls(system[:, chosen], target)
+        except RuntimeError:  # no solution within its iteration limit
+            chosen, weights = list(range(energies.size)), photons
+            break
+        weights = weights / weights.sum()
         missing = target - system[:, chosen] @ weights
-    return energies[chosen], weights / weights.sum()
+    used = weights > 0.0
+    result = energies[chosen][used], weights[used]
+    for array in result:
+        array.flags.writeable = False
+    return result
+
+
+def _sum_over_energies(
+    names: tuple[str, ...], paths: list[np.ndarray], energies: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    ratios = np.array([_relative_attenuation(name, energies) for name in names], dtype=np.float32)
+    total = np.zeros(paths[0].shape, dtype=np.float32)
+    for index, weight in enumerate(weights.astype(np.float32)):
+        exponent = np.zeros_like(total)
+        for path, ratio in zip(paths, ratios[:, index]):
+            exponent -= ratio * path
+        total += weight * np.exp(exponent, out=exponent)
+    return total
 
 
 def spectral_transmission(
@@ -171,14 +204,14 @@ def spectral_transmission(
         kvp: Tube voltage in kV.
         filtration_mm_al: Total filtration in mm of aluminum.
     """
-    names = tuple(sorted(line_integrals))
-    energies, weights = reduced_spectrum(float(kvp), float(filtration_mm_al), names)
-    ratios = np.array([_relative_attenuation(name, energies) for name in names], dtype=np.float32)
-    paths = [np.asarray(line_integrals[name], dtype=np.float32) for name in names]
-    total = np.zeros(np.broadcast_shapes(*(path.shape for path in paths)), dtype=np.float32)
-    for index, weight in enumerate(weights.astype(np.float32)):
-        exponent = np.zeros_like(total)
-        for path, ratio in zip(paths, ratios[:, index]):
-            exponent -= ratio * path
-        total += weight * np.exp(exponent, out=exponent)
-    return total
+    names = tuple(line_integrals)
+    paths = [np.asarray(path, dtype=np.float32) for path in line_integrals.values()]
+    kvp, filtration_mm_al = float(kvp), float(filtration_mm_al)
+    transmission = _sum_over_energies(names, paths, *reduced_spectrum(kvp, filtration_mm_al))
+    beyond = sum(paths) > _FIT_TOTAL
+    for name, path in zip(names, paths):
+        beyond |= path > _FIT_RANGE[name]
+    if beyond.any():
+        rest = [path[beyond] for path in paths]
+        transmission[beyond] = _sum_over_energies(names, rest, *_full_spectrum(kvp, filtration_mm_al))
+    return transmission

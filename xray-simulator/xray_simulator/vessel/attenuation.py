@@ -56,6 +56,7 @@ import warp as wp
 
 from ..absorbers._warp import read_out, torch_stream, warp_rays
 from ..absorbers.rays import DetectorRays
+from ..spectral import REFERENCE_ENERGY_KEV, mass_attenuation_cm2_per_g
 from .state import VesselState
 
 #: Segments shorter than this carry no geometry worth a chord, and a degenerate axis makes the
@@ -516,10 +517,16 @@ class PosedVessel:
         return self.attenuation.line_integral(self.state, rays, as_torch=as_torch)
 
     def attenuation_by_material(self, rays: DetectorRays) -> dict[str, np.ndarray]:
-        """Return the iodine's line integral at 60 keV, ``(envs, height, width)``."""
+        """Return the iodine's line integral at 60 keV, ``(envs, height, width)``.
+
+        It follows from the iodine concentration, so the HU range of the attenuation curve does
+        not limit it. A state without a concentration counts its attenuation as iodine.
+        """
         state = self.state
-        if state.iodine_mu_per_mm is not None:
-            state = replace(state, mu_per_mm=state.iodine_mu_per_mm)
+        if state.concentration_mg_per_ml is not None:
+            # mg/mL times cm^2/g is 1e-3 per cm, or 1e-4 per mm.
+            per_mg = 1e-4 * float(mass_attenuation_cm2_per_g("iodine", REFERENCE_ENERGY_KEV))
+            state = replace(state, mu_per_mm=per_mg * state.concentration_mg_per_ml)
         return {"iodine": self.attenuation.line_integral(state, rays)}
 
 

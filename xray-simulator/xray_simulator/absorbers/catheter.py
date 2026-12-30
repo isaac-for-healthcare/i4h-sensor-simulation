@@ -353,7 +353,8 @@ class CatheterAttenuation:
     ) -> dict[str, np.ndarray]:
         """Return the line integral of the nitinol shaft and of the tungsten marker apart.
 
-        The coefficients of :class:`CatheterMaterial` are taken as the values at 60 keV. The
+        The coefficients of :class:`CatheterMaterial` are taken as the values at 60 keV, and the
+        marker follows the curve of tungsten, whatever metal its coefficient stands for. The
         two parts add up to :meth:`line_integral`.
         """
         if self._parts is None:
