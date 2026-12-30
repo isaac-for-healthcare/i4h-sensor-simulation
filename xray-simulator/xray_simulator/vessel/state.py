@@ -58,6 +58,15 @@ class VesselState:
     mu_per_mm: np.ndarray
     concentration_mg_per_ml: np.ndarray | None = None
 
+    def _init_concentration(self, envs: int, nodes: int) -> None:
+        if self.concentration_mg_per_ml is None:
+            return
+        # A copy: the transport model may update its array before this state is rendered.
+        values = np.array(self.concentration_mg_per_ml, dtype=np.float32)
+        if values.shape not in ((nodes,), (1, nodes), (envs, nodes)):
+            raise ValueError(f"concentration_mg_per_ml must be ({envs}, {nodes}) or ({nodes},), got {values.shape}")
+        object.__setattr__(self, "concentration_mg_per_ml", np.broadcast_to(values, (envs, nodes)))
+
     @property
     def on_device(self) -> bool:
         """Whether the geometry is held as torch tensors rather than numpy."""
@@ -76,6 +85,7 @@ class VesselState:
             raise ValueError(f"edges index outside the {nodes} supplied nodes")
         object.__setattr__(self, "points_mm", points)
         object.__setattr__(self, "edges", edges)
+        self._init_concentration(envs, nodes)
         for name in ("radii_mm", "mu_per_mm"):
             values = np.asarray(getattr(self, name), dtype=np.float32)
             # Length-checked before broadcasting, so a wrong-sized array reports which field is
@@ -98,6 +108,7 @@ class VesselState:
             raise ValueError(f"edges index outside the {nodes} supplied nodes")
         object.__setattr__(self, "points_mm", points)
         object.__setattr__(self, "edges", edges)
+        self._init_concentration(envs, nodes)
         for name in ("radii_mm", "mu_per_mm"):
             values = torch.as_tensor(getattr(self, name), dtype=torch.float32, device=points.device)
             if values.ndim == 1 and len(values) == nodes:

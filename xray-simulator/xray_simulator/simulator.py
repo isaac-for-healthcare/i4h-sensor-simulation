@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Iterator, Sequence
 
 import numpy as np
 
-from .absorbers import Absorber, DetectorRays, SpectralAbsorber, composite
+from .absorbers import Absorber, DetectorRays, SpectralAbsorber
 from .beam import automatic_exposure_mas, photons_per_pixel, photons_per_pixel_per_mas
 from .config import DisplaySettings, SimulatorConfig, resolve_display_settings
 from .display import apply_display, calibrate_display
@@ -518,7 +518,10 @@ class xray_simulator:
         physics = self._config.physics
         if not physics.energy_dependent:
             image = self._renderer.render(pose.rotation, pose.translation)
-            return image if rays is None else self._detector_image(composite(image, absorbers, rays)).astype(np.float32)
+            if rays is None:
+                return image
+            total = sum(self._detector_image(absorber.line_integral(rays)) for absorber in absorbers)
+            return (image * np.exp(-total)).astype(np.float32)
 
         paths = {}
         for name, renderer in self._material_renderers.items():

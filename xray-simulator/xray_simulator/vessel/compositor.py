@@ -183,10 +183,6 @@ class VesselContrast:
         if mu_per_mm.ndim == 2 and mu_per_mm.shape[0] != envs:
             mu_per_mm = _broadcast(mu_per_mm, (envs, mu_per_mm.shape[1]))
         radii_mm = _broadcast(rest.radii_mm[:1], (envs, rest.radii_mm.shape[1]))
-        if concentration_mg_per_ml is not None:
-            # A copy: the transport model may update its array before this state is rendered.
-            iodine = np.array(concentration_mg_per_ml, dtype=np.float32)
-            concentration_mg_per_ml = np.broadcast_to(iodine, (envs, iodine.shape[-1]))
         return replace(
             rest,
             points_mm=points_mm,
@@ -255,7 +251,7 @@ def subtract(live_transmission: Any, mask_transmission: Any) -> Any:
     """A DSA frame: the live transmission divided by the contrast-free mask's.
 
     Dividing transmissions is subtracting line integrals, which is what a DSA system does in the
-    log domain. Everything static cancels identically -- including the carve's own residual, which
+    log domain. Everything static cancels -- including the carve's own residual, which
     can be several times the wall-motion signal and would otherwise dominate it. With
     ``XrayPhysics.energy_dependent`` anatomy still cancels where there is no contrast; behind thick
     anatomy the beam is harder and the same contrast subtracts to a little less, as in a real DSA.

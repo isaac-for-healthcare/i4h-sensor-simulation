@@ -19,7 +19,7 @@ The attenuation of a material changes with the photon energy, each material in i
 Every material is described here by its line integral at 60 keV, the energy of the
 ``physical`` HU-to-μ curve, and by the ratio of its NIST mass attenuation coefficient at other
 energies to the one at 60 keV. At 60 keV the result is therefore the image the simulator
-renders without this module.
+renders without this module, except for injected iodine, which follows from its concentration.
 """
 
 from __future__ import annotations
@@ -158,24 +158,25 @@ def reduced_spectrum(kvp: float, filtration_mm_al: float) -> tuple[np.ndarray, n
     system = np.vstack([transmission / (transmission @ photons)[:, None], np.full(energies.size, 30.0)])
     target = np.append(np.ones(len(paths)), 30.0)
     size = np.linalg.norm(system, axis=0)
+    result = energies, photons  # unless fewer will do
     chosen: list[int] = []
-    weights = photons
     missing = target
-    # Ends after every bin at the latest, with the full spectrum. A bin that gets no weight stays
-    # a candidate, or it would be picked again and again.
-    while len(chosen) < energies.size and np.abs(missing).max() > _FIT_TOLERANCE:
+    # A bin that gets no weight stays a candidate, or it would be picked again and again.
+    for _ in range(energies.size):
         gain = system.T @ missing / size
         gain[chosen] = -np.inf
         chosen.append(int(gain.argmax()))
         try:
             weights, _ = nnls(system[:, chosen], target)
         except RuntimeError:  # no solution within its iteration limit
-            chosen, weights = list(range(energies.size)), photons
+            break
+        if not 0.0 < weights.sum() < np.inf:
             break
         weights = weights / weights.sum()
         missing = target - system[:, chosen] @ weights
-    used = weights > 0.0
-    result = energies[chosen][used], weights[used]
+        if np.abs(missing).max() <= _FIT_TOLERANCE:
+            result = energies[chosen][weights > 0.0], weights[weights > 0.0]
+            break
     for array in result:
         array.flags.writeable = False
     return result

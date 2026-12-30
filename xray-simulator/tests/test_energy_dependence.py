@@ -153,11 +153,21 @@ def test_reduced_spectrum_agrees_with_the_full_spectrum(kvp, filtration):
             assert got == pytest.approx(full_spectrum_transmission(paths, kvp, filtration), rel=0.005)
 
 
-def test_reduced_spectrum_falls_back_to_the_full_one(monkeypatch):
-    def fail(system, target):
-        raise RuntimeError("Maximum number of iterations reached.")
+def no_solution(system, target):
+    raise RuntimeError("Maximum number of iterations reached.")
 
-    monkeypatch.setattr("scipy.optimize.nnls", fail)
+
+def no_weights(system, target):
+    return np.zeros(system.shape[1]), 0.0
+
+
+def never_better(system, target):
+    return np.eye(system.shape[1])[0], 0.0
+
+
+@pytest.mark.parametrize("solver", [no_solution, no_weights, never_better])
+def test_reduced_spectrum_falls_back_to_the_full_one(monkeypatch, solver):
+    monkeypatch.setattr("scipy.optimize.nnls", solver)
     energies, weights = reduced_spectrum.__wrapped__(80.0, 2.5)
     full, photons = tube_spectrum(80.0, 2.5)
 
@@ -366,10 +376,8 @@ def test_an_absorber_without_materials_is_refused_only_with_energy_dependence(ma
 def test_a_malformed_absorber_is_refused(make_simulator, beam, result, match):
     absorber = Slab("iodine", 1.0)
     absorber.line_integral = lambda rays, as_torch=False: result.astype(np.float32)
-    # Outside the energy model a wrong shape can still broadcast to the detector.
-    if beam or np.isnan(result).any():
-        with pytest.raises(ValueError, match=match):
-            make_simulator(**beam).render_frame(absorbers=[absorber])
+    with pytest.raises(ValueError, match=match):
+        make_simulator(**beam).render_frame(absorbers=[absorber])
 
 
 @pytest.mark.parametrize("beam", [{}, ENERGY])
@@ -424,6 +432,8 @@ def test_catheter_and_vessel_name_their_materials():
     state = vessel.state(concentration_mg_per_ml=moving)
     moving[:] = 0.0
     assert vessel.absorber(state).attenuation_by_material(rays)["iodine"].max() > 0.4
+    with pytest.raises(ValueError, match="concentration_mg_per_ml must be"):
+        replace(state, concentration_mg_per_ml=np.ones(39))
     # At rest only the attenuation of the scan is known, and it counts as iodine.
     rest = vessel.absorber()
     np.testing.assert_array_equal(rest.attenuation_by_material(rays)["iodine"], rest.line_integral(rays))
