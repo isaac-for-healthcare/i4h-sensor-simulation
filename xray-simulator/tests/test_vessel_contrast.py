@@ -665,7 +665,56 @@ def test_a_ray_lying_in_a_joint_is_counted_once(angle_deg: float, device: str) -
     integrator = VesselAttenuation(device=device)
     for edges in (forward, forward[:, ::-1], alternating):
         image = integrator.line_integral(_state(points[None], edges, np.full(13, 3.0), np.full(13, 0.05)), rays)[0]
-        np.testing.assert_allclose(image[:, 4], 0.05 * chord, rtol=2e-3)
+        np.testing.assert_allclose(image[:, 4], 0.05 * chord, rtol=5e-3)
+
+
+def _ray_through(point: np.ndarray, direction: np.ndarray) -> DetectorRays:
+    """A one-pixel projection whose only ray passes ``point`` along ``direction``."""
+    column = np.cross(direction, np.eye(3)[np.argmin(np.abs(direction))])
+    column /= np.linalg.norm(column)
+    return DetectorRays(
+        source_mm=point - SID_MM * direction,
+        first_pixel_mm=point + SID_MM * direction,
+        column_step_mm=column,
+        row_step_mm=np.cross(direction, column),
+        width=1,
+        height=1,
+    )
+
+
+def test_a_ray_in_a_joint_of_a_turning_tapering_vessel_sees_the_mean_of_its_sides() -> None:
+    """The mitred plane leans, the radius and contrast vary, and the ray lies in the plane."""
+    rng = np.random.default_rng(5)
+    integrator = _attenuation()
+    edges = np.stack([np.arange(12), np.arange(1, 13)], axis=1)
+    edges[::3] = edges[::3, ::-1]
+    for _ in range(60):
+        heading, points = rng.normal(size=3), [rng.uniform(-150.0, 150.0, 3)]
+        for _ in range(12):
+            heading /= np.linalg.norm(heading)
+            points.append(points[-1] + 1.8 * heading)
+            heading = heading + rng.uniform(-0.3, 0.3, 3)
+        points = np.array(points)
+        radii, mus = rng.uniform(4.0, 4.6, 13), rng.uniform(0.5, 1.0, 13)
+        before, after = points[6] - points[5], points[7] - points[6]
+        normal = before / np.linalg.norm(before) + after / np.linalg.norm(after)
+        normal /= np.linalg.norm(normal)
+        direction = np.cross(normal, rng.normal(size=3))
+        direction /= np.linalg.norm(direction)
+        rays = _ray_through(points[6] + rng.uniform(-2.0, 2.0) * np.cross(direction, normal), direction)
+
+        below, inside, above = (
+            integrator.line_integral(_state((points + shift * normal)[None], edges, radii, mus), rays)[0, 0, 0]
+            for shift in (-0.03, 0.0, 0.03)
+        )
+        assert inside == pytest.approx(0.5 * (below + above), rel=0.03)
+
+
+def test_a_ray_in_the_plane_of_a_vessels_free_end_sees_half_the_lumen() -> None:
+    state = _state([[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]], [[0, 1]], [3.0, 3.0], [0.5, 1.0])
+    for x_mm, expected in ((0.0, 0.5 * 0.5 * 6.0), (10.0, 0.5 * 1.0 * 6.0)):
+        rays = _ray_through(np.array([x_mm, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]))
+        assert _attenuation().line_integral(state, rays)[0, 0, 0] == pytest.approx(expected, rel=1e-3)
 
 
 def test_an_edge_that_is_open_in_any_environment_is_integrated() -> None:

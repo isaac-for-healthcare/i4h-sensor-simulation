@@ -54,7 +54,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from ..absorbers._warp import in_joint_plane, read_out, torch_stream, warp_rays
+from ..absorbers._warp import joint_share, read_out, torch_stream, warp_rays
 from ..absorbers.rays import DetectorRays
 from ..spectral import REFERENCE_ENERGY_KEV, mass_attenuation_cm2_per_g
 from .state import VesselState
@@ -81,6 +81,17 @@ def _clip_halfspace(low: float, high: float, constant: float, rate: float) -> wp
 
 
 @wp.func
+def _clip_to_joint(bounds: wp.vec2, nearest: float, radius: float) -> wp.vec2:
+    """Keep a ray that runs in a joint plane to the section of the lumen there.
+
+    :func:`joint_share` allows the plane to lean by up to 60 degrees, where the section reaches two
+    radii from the node; the rest is room for a taper. Without a limit a ray leaving the plane
+    slowly would be followed into the segment's extension beyond the joint.
+    """
+    return wp.vec2(wp.max(bounds[0], nearest - 3.0 * radius), wp.min(bounds[1], nearest + 3.0 * radius))
+
+
+@wp.func
 def _frustum_chord(
     origin: wp.vec3,
     direction: wp.vec3,
@@ -101,7 +112,7 @@ def _frustum_chord(
     Returns:
         ``(chord_length, axial_fraction)``, where the fraction is the chord midpoint's position
         along the segment in ``[0, 1]``. A length of zero means the ray misses. A ray lying in
-        a joint plane is shared with the neighbouring segment, so its length counts half.
+        a joint plane is shared with the neighbouring segment, so each counts part of its length.
     """
     axis_vector = end - start
     length = wp.length(axis_vector)
@@ -136,15 +147,19 @@ def _frustum_chord(
     plane_end = normal_end
     if wp.dot(normal_end, axis) < 0.0:
         plane_end = -normal_end
-    # A ray lying in the joint is on neither side of it, so there the two halve the chord instead.
+    # A ray lying in the joint is on neither side of it, so there the two split the chord instead.
     weight = float(1.0)
     bounds = wp.vec2(-shift, span - shift)
-    if in_joint_plane(offset, direction, plane_start, radius_start):
-        weight -= 0.5
+    share_start = joint_share(origin, direction, start, plane_start, axis, radius_start)
+    if share_start >= 0.0:
+        weight -= 1.0 - share_start
+        bounds = _clip_to_joint(bounds, wp.dot(start - local_origin, direction), radius_start)
     else:
         bounds = _clip_halfspace(bounds[0], bounds[1], wp.dot(offset, plane_start), wp.dot(direction, plane_start))
-    if in_joint_plane(local_origin - end, direction, plane_end, radius_end):
-        weight -= 0.5
+    share_end = joint_share(origin, direction, end, -plane_end, axis, radius_end)
+    if share_end >= 0.0:
+        weight -= 1.0 - share_end
+        bounds = _clip_to_joint(bounds, wp.dot(end - local_origin, direction), radius_end)
     else:
         bounds = _clip_halfspace(
             bounds[0], bounds[1], wp.dot(end - local_origin, plane_end), -wp.dot(direction, plane_end)
@@ -206,7 +221,7 @@ def _frustum_chord(
     if exit_ <= entry:
         return wp.vec2(0.0, 0.0)
     midpoint_axial = axial_offset + 0.5 * (entry + exit_) * axial_direction
-    return wp.vec2(weight * (exit_ - entry), wp.clamp(midpoint_axial / length, 0.0, 1.0))
+    return wp.vec2(wp.max(weight, 0.0) * (exit_ - entry), wp.clamp(midpoint_axial / length, 0.0, 1.0))
 
 
 @wp.kernel
@@ -561,7 +576,7 @@ def _joint_normals(points: np.ndarray, edges: np.ndarray, unit: np.ndarray) -> n
 
     A node where more than two segments meet has no plane separating all of them. The average is
     still shared, so a parent does not overlap its children, but the children overlap each other
-    within a radius of the bifurcation.
+    within a radius of the bifurcation. A ray lying in that plane sees the mean of its two sides.
     """
     # Any one incident direction, as the reference each node's contributions are aligned to.
     # Which one is arbitrary and the bisector does not depend on it, only its overall sign does.

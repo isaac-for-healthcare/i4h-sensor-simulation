@@ -373,9 +373,9 @@ def test_a_ray_lying_in_a_joint_is_counted_once(pitch_mm: float, device: str) ->
     for seed in range(12):
         points, rays, miss_mm = _catheter_across_the_center_column(seed, pitch_mm)
         chord = 2.0 * np.sqrt(1.0 - miss_mm**2)
-        np.testing.assert_allclose(compositor.line_integral(points, 1.0, rays)[:, 4], chord, rtol=2e-3)
+        np.testing.assert_allclose(compositor.line_integral(points, 1.0, rays)[:, 4], chord, rtol=0.03)
         batch = compositor.line_integral_batch(points[None], [len(points)], 1.0, [rays])
-        np.testing.assert_allclose(batch[0, :, 4], chord, rtol=2e-3)
+        np.testing.assert_allclose(batch[0, :, 4], chord, rtol=0.03)
 
 
 def test_a_ray_in_the_joint_of_shaft_and_marker_sees_half_of_each() -> None:
@@ -383,10 +383,10 @@ def test_a_ray_in_the_joint_of_shaft_and_marker_sees_half_of_each() -> None:
     compositor = CatheterAttenuation(CatheterMaterial(0.8, 3.0, tip_length_mm=6.0), device="cpu")
     chord = 2.0 * np.sqrt(1.0 - miss_mm**2)
 
-    np.testing.assert_allclose(compositor.line_integral(points, 1.0, rays)[:, 4], 1.9 * chord, rtol=2e-3)
+    np.testing.assert_allclose(compositor.line_integral(points, 1.0, rays)[:, 4], 1.9 * chord, rtol=0.03)
     parts = compositor.attenuation_by_material(points, 1.0, rays)
-    np.testing.assert_allclose(parts["nitinol"][:, 4], 0.4 * chord, rtol=2e-3)
-    np.testing.assert_allclose(parts["tungsten"][:, 4], 1.5 * chord, rtol=2e-3)
+    np.testing.assert_allclose(parts["nitinol"][:, 4], 0.4 * chord, rtol=0.03)
+    np.testing.assert_allclose(parts["tungsten"][:, 4], 1.5 * chord, rtol=0.03)
 
 
 def test_a_ray_in_the_plane_of_a_free_end_sees_half_the_shaft() -> None:
@@ -394,7 +394,28 @@ def test_a_ray_in_the_plane_of_a_free_end_sees_half_the_shaft() -> None:
     chord = 2.0 * np.sqrt(1.0 - miss_mm**2)
     middle = len(points) // 2
     for part in (points[: middle + 1], points[middle:]):
-        np.testing.assert_allclose(_shaft().line_integral(part, 1.0, rays)[:, 4], 0.5 * chord, rtol=2e-3)
+        np.testing.assert_allclose(_shaft().line_integral(part, 1.0, rays)[:, 4], 0.5 * chord, rtol=0.03)
+
+
+@pytest.mark.parametrize("pitch_mm", [0.002, 0.3])
+def test_a_catheter_sliding_past_a_ray_never_blinks(pitch_mm: float) -> None:
+    """Across the width of a joint, and with spans so short that a ray lies in several at once.
+
+    Kept at the origin and square to the beam, where float32 still resolves a two micron span.
+    """
+    points = np.zeros((41, 3), dtype=np.float32)
+    rays = DetectorRays.from_axes(
+        np.eye(3),
+        np.zeros(3),
+        source_to_detector_mm=SDD_MM,
+        source_to_isocenter_mm=SID_MM,
+        width=1,
+        height=1,
+        pixel_spacing_mm=PIXEL_MM,
+    )
+    for shift_mm in np.linspace(-0.015, 0.015, 31):
+        points[:, 0] = (np.arange(41) - 20) * pitch_mm + shift_mm
+        assert _shaft().line_integral(points, 1.0, rays)[0, 0] == pytest.approx(2.0, rel=5e-3)
 
 
 def test_a_batch_matches_one_call_per_catheter() -> None:

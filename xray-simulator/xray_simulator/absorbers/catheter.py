@@ -24,9 +24,9 @@ Chords are solved analytically rather than sampled, because a half-millimetre sh
 than a sensible march step and sampling aliases it in and out of view along its length. Spans
 end flat rather than rounded, so consecutive spans meet at a shared plane instead of overlapping:
 solvers place nodes a fraction of a millimetre apart, and rounded ends would have several spans
-claiming the same material. A ray lying in a shared plane counts half in each span. What flat ends
-leave unmodelled is a wedge on the outside of each bend, roughly the radius times the half-angle,
-well under a pixel for a catheter.
+claiming the same material. A ray lying in a shared plane is split between the two
+spans. What flat ends leave unmodelled is a wedge on the outside of each bend, roughly the radius
+times the half-angle, well under a pixel for a catheter.
 
 Requires ``warp-lang`` (the ``warp`` extra).
 """
@@ -40,7 +40,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from ._warp import in_joint_plane, read_out, torch_stream, warp_rays
+from ._warp import joint_share, read_out, torch_stream, warp_rays
 from .rays import DetectorRays
 
 # Below this a span carries no geometry: its endpoints coincide and its axis is undefined.
@@ -94,7 +94,7 @@ def _cylinder_chord(
 ) -> float:
     """Length of the ray lying inside one span, in the units of the endpoints.
 
-    A ray lying in an end plane is shared with the neighbouring span, so it counts half.
+    A ray lying in an end plane is shared with the neighbouring span, so each counts part of it.
     """
     axis = end - start
     length = wp.length(axis)
@@ -135,14 +135,16 @@ def _cylinder_chord(
         if exit_ > entry:
             before = -1.0e30
             after = 1.0e30
-            if in_joint_plane(offset, direction, axis, radius):
-                weight -= 0.5
-            else:
+            share_start = joint_share(origin, direction, start, axis, axis, radius)
+            if share_start < 0.0:
                 before = 0.0
-            if in_joint_plane(local_origin - end, direction, axis, radius):
-                weight -= 0.5
             else:
+                weight -= 1.0 - share_start
+            share_end = joint_share(origin, direction, end, -axis, axis, radius)
+            if share_end < 0.0:
                 after = length
+            else:
+                weight -= 1.0 - share_end
             if wp.abs(axial_direction) > 1.0e-12:
                 first = (before - axial_offset) / axial_direction
                 second = (after - axial_offset) / axial_direction
@@ -156,7 +158,7 @@ def _cylinder_chord(
         entry = wp.max(entry, -shift)
         exit_ = wp.min(exit_, span - shift)
         if exit_ > entry:
-            chord = weight * (exit_ - entry)
+            chord = wp.max(weight, 0.0) * (exit_ - entry)
     return chord
 
 
