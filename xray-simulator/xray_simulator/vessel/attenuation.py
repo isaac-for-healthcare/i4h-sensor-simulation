@@ -48,7 +48,7 @@ Requires ``warp-lang`` (the ``warp`` extra).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -514,6 +514,13 @@ class PosedVessel:
 
     def line_integral(self, rays: DetectorRays, *, as_torch: bool = False) -> Any:
         return self.attenuation.line_integral(self.state, rays, as_torch=as_torch)
+
+    def attenuation_by_material(self, rays: DetectorRays) -> dict[str, np.ndarray]:
+        """Return the iodine's line integral at 60 keV, ``(envs, height, width)``."""
+        state = self.state
+        if state.iodine_mu_per_mm is not None:
+            state = replace(state, mu_per_mm=state.iodine_mu_per_mm)
+        return {"iodine": self.attenuation.line_integral(state, rays)}
 
 
 def _joint_normals(points: np.ndarray, edges: np.ndarray, unit: np.ndarray) -> np.ndarray:

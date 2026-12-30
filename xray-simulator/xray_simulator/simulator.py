@@ -26,11 +26,12 @@ import warnings
 from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Sequence
 
 import numpy as np
 
-from .beam import photons_per_pixel
+from .absorbers import Absorber, DetectorRays, SpectralAbsorber, composite
+from .beam import automatic_exposure_mas, photons_per_pixel, photons_per_pixel_per_mas
 from .config import DisplaySettings, SimulatorConfig, resolve_display_settings
 from .display import apply_display, calibrate_display
 from .geometry import (
@@ -40,6 +41,7 @@ from .geometry import (
     view_rotation,
     volume_center_xyz_mm,
 )
+from .spectral import spectral_transmission, split_soft_tissue_and_bone
 from .volume import PreprocessedVolume
 
 if TYPE_CHECKING:
@@ -176,6 +178,8 @@ class Frame:
         intensity: Pre-display intensity, kept when ``OutputSettings.keep_intensity`` is set,
             which is what allows :meth:`with_appearance` to switch modes after rendering.
         i0: Incident beam intensity the render used, needed to interpret ``intensity``.
+        mas: Exposure of the frame in mAs, None without tube settings. The automatic exposure
+            control was at its limit when this equals ``XrayPhysics.aec_max_mas``.
     """
 
     image: np.ndarray
@@ -184,6 +188,7 @@ class Frame:
     timestamp_ms: float = 0.0
     intensity: np.ndarray | None = None
     i0: float = 1.0
+    mas: float | None = None
 
     def with_appearance(self, appearance: str | DisplaySettings) -> "Frame":
         """Return the same render shown in another mode, e.g. fluoroscopy as an X-ray.
@@ -376,13 +381,21 @@ class xray_simulator:
         self._metrics = SimulatorMetrics()
         self._frame_times = deque(maxlen=100)  # Rolling window for FPS
         self._frame_warning_issued = False
-        # Photons at intensity 1 for the quantum noise; 0 without tube settings
-        self._tube_photons = 0.0
-        if self._config.physics.mas is not None:
-            self._tube_photons = photons_per_pixel(self._config.physics, self._config.geometry) / self._config.physics.i0
+        # Renderers of the soft tissue and of the bone, in place of _renderer
+        self._material_renderers: dict[str, Any] = {}
+        physics = self._config.physics
+        self._photons_per_mas = 0.0
+        if physics.counts_photons:
+            self._photons_per_mas = photons_per_pixel_per_mas(physics, self._config.geometry)
+            # Reject an exposure that cannot be counted now, not at the first frame.
+            highest = physics.mas if physics.mas is not None else physics.aec_max_mas
+            photons_per_pixel(replace(physics, mas=highest, aec_target_photons=None, aec_max_mas=None), self._config.geometry)
             if not self._config.realism.enabled:
                 warnings.warn(
-                    "kvp and mas only set the image noise, which needs realism.enabled=True", UserWarning, stacklevel=2
+                    "the exposure (mas or aec_target_photons) only sets the image noise, which needs "
+                    "realism.enabled=True",
+                    UserWarning,
+                    stacklevel=2,
                 )
 
         realism = self._config.realism
@@ -396,6 +409,18 @@ class xray_simulator:
 
     def _init_renderer(self) -> None:
         """Initialize the Slang DiffDRR rendering backend."""
+        if self._config.physics.energy_dependent:
+            soft_tissue, bone = split_soft_tissue_and_bone(self._volume)
+            # Unit intensity, so that the line integral is the logarithm of what comes back.
+            self._material_renderers = {
+                "soft_tissue": self._create_renderer(soft_tissue, i0=1.0),
+                "bone": self._create_renderer(bone, i0=1.0),
+            }
+        else:
+            self._renderer = self._create_renderer(self._volume.mu_volume, i0=self._config.physics.i0)
+
+    def _create_renderer(self, mu_volume: np.ndarray, i0: float) -> Any:
+        """Create a renderer for one volume with the configured C-arm."""
         cfg = self._config
 
         try:
@@ -412,13 +437,13 @@ class xray_simulator:
                 source_to_detector_mm=cfg.geometry.source_to_detector_mm,
                 source_to_isocenter_mm=cfg.geometry.source_to_isocenter_mm,
                 step_mm=cfg.physics.step_mm,
-                i0=cfg.physics.i0,
+                i0=i0,
                 normalize=False,
                 invert=False,
             )
 
-            self._renderer = SlangDiffDRRRenderer(
-                mu_volume=self._volume.mu_volume,
+            return SlangDiffDRRRenderer(
+                mu_volume=mu_volume,
                 spacing_zyx_mm=self._volume.spacing_zyx_mm,
                 origin_xyz_mm=self._volume.metadata.origin_xyz_mm or (0.0, 0.0, 0.0),
                 cfg=slang_cfg,
@@ -436,6 +461,7 @@ class xray_simulator:
         rotation: tuple[float, float, float] = (0.0, 0.0, 0.0),
         translation: tuple[float, float, float] = (0.0, 0.0, 0.0),
         pose: Pose | None = None,
+        absorbers: Iterable[Absorber] = (),
     ) -> Frame:
         """Render a single fluoroscopy frame.
 
@@ -455,6 +481,9 @@ class xray_simulator:
             rotation: Euler angles (rx, ry, rz) in radians.
             translation: Translation (tx, ty, tz) in mm.
             pose: Alternative to rotation/translation. If provided, overrides them.
+            absorbers: Objects outside the volume, such as a catheter or a contrast-filled
+                vessel, see :mod:`xray_simulator.absorbers`. They attenuate the beam before
+                exposure control, scatter and noise. Their positions are in the world frame of the volume.
 
         Returns:
             Rendered Frame object.
@@ -463,20 +492,80 @@ class xray_simulator:
             pose = Pose(rotation=rotation, translation=translation)
 
         self._check_view_frame(pose)
-        frame = self._render_pose(pose)
+        frame = self._render_pose(pose, absorbers=absorbers)
         self._autosave(frame)
         return frame
 
-    def _render_pose(self, pose: Pose, frame_idx: int = 0, state: PersistenceState | None = None) -> Frame:
+    def _render_intensity(self, pose: Pose, absorbers: Iterable[Absorber] = ()) -> np.ndarray:
+        """Render the intensity that reaches the detector, before exposure, realism and display."""
+        absorbers = tuple(absorbers)
+        geometry = self._config.geometry
+        rays = None
+        if absorbers:
+            rays = DetectorRays.for_pose(
+                pose.rotation,
+                pose.translation,
+                self.volume_center_xyz_mm,
+                source_to_detector_mm=geometry.source_to_detector_mm,
+                source_to_isocenter_mm=geometry.source_to_isocenter_mm,
+                width=geometry.detector_width_px,
+                height=geometry.detector_height_px,
+                pixel_spacing_mm=geometry.pixel_spacing_mm,
+                pixel_spacing_y_mm=geometry.pixel_spacing_y_mm,
+                detector_offset_xy_mm=geometry.detector_offset_xy_mm,
+            )
+
+        physics = self._config.physics
+        if not physics.energy_dependent:
+            image = self._renderer.render(pose.rotation, pose.translation)
+            return image if rays is None else self._single_frame(composite(image, absorbers, rays)).astype(np.float32)
+
+        paths = {}
+        for name, renderer in self._material_renderers.items():
+            transmission = renderer.render(pose.rotation, pose.translation)
+            paths[name] = -np.log(np.maximum(transmission, np.finfo(np.float32).tiny))
+        for absorber in absorbers:
+            if not isinstance(absorber, SpectralAbsorber):
+                raise TypeError(
+                    f"energy_dependent needs to know the materials of {type(absorber).__name__}; "
+                    "give it an attenuation_by_material(rays) method"
+                )
+            for name, path in absorber.attenuation_by_material(rays).items():
+                paths[name] = paths.get(name, 0.0) + self._single_frame(path)
+        return physics.i0 * spectral_transmission(paths, physics.kvp, physics.filtration_mm_al)
+
+    @staticmethod
+    def _single_frame(image: np.ndarray) -> np.ndarray:
+        """Drop the environment axis of a vessel, which must hold one environment."""
+        if image.ndim == 3:
+            if image.shape[0] != 1:
+                raise ValueError(f"an absorber of a frame must hold one environment, got {image.shape[0]}")
+            image = image[0]
+        return image
+
+    def _exposure_mas(self, intensity: np.ndarray) -> float | None:
+        """Return the mAs of a frame: the fixed value, or what the exposure control picks."""
+        physics = self._config.physics
+        if physics.aec_target_photons is None:
+            return physics.mas
+        return automatic_exposure_mas(intensity / physics.i0, physics, self._config.geometry)
+
+    def _render_pose(
+        self,
+        pose: Pose,
+        frame_idx: int = 0,
+        state: PersistenceState | None = None,
+        absorbers: Iterable[Absorber] = (),
+    ) -> Frame:
         """Render one frame at a pose, without the view check or the automatic save."""
         start_time = time.perf_counter()
 
-        # Render using Slang DiffDRR
-        image = self._renderer.render(pose.rotation, pose.translation)
+        image = self._render_intensity(pose, absorbers)
+        mas = self._exposure_mas(image)
 
         # Apply realism if enabled
         if self._config.realism.enabled:
-            image = self._apply_realism(image, seed_offset=frame_idx, state=state)
+            image = self._apply_realism(image, seed_offset=frame_idx, state=state, mas=mas)
 
         intensity = image if self._config.output.keep_intensity else None
         image = self._to_display(image)
@@ -492,6 +581,7 @@ class xray_simulator:
             timestamp_ms=elapsed_ms,
             intensity=intensity,
             i0=self._config.physics.i0,
+            mas=mas,
         )
 
     def _autosave(self, frame: Frame) -> None:
@@ -505,6 +595,7 @@ class xray_simulator:
         poses: Sequence[Pose] | Sequence[dict],
         fps: float = 30.0,
         progress: bool = True,
+        absorbers: Sequence[Iterable[Absorber]] | None = None,
     ) -> CineSequence:
         """Render a cine (movie) sequence of fluoroscopy frames.
 
@@ -515,10 +606,16 @@ class xray_simulator:
             poses: Sequence of Pose objects or dicts with rotation/translation.
             fps: Target frames per second (for metadata).
             progress: If True, print progress.
+            absorbers: For each pose the absorbers of that frame, as in :meth:`render_frame`.
 
         Returns:
             CineSequence containing all rendered frames.
+
+        Raises:
+            ValueError: If ``absorbers`` does not have one entry per pose.
         """
+        if absorbers is not None and len(absorbers) != len(poses):
+            raise ValueError(f"absorbers needs one entry per pose, got {len(absorbers)} for {len(poses)} poses")
         # Imported here: the rendering package loads the GPU modules.
         from .rendering.realism import PersistenceState
 
@@ -534,7 +631,8 @@ class xray_simulator:
 
             self._check_view_frame(pose)
 
-            frames.append(self._render_pose(pose, frame_idx=i, state=state))
+            extra = () if absorbers is None else absorbers[i]
+            frames.append(self._render_pose(pose, frame_idx=i, state=state, absorbers=extra))
 
             if progress and (i + 1) % 10 == 0:
                 current_fps = 1000.0 / np.mean(list(self._frame_times)[-10:])
@@ -552,6 +650,7 @@ class xray_simulator:
         self,
         pose_generator: Iterator[Pose | dict],
         max_frames: int | None = None,
+        absorbers: Iterable[Iterable[Absorber]] | None = None,
     ) -> Iterator[Frame]:
         """Stream frames in real-time from a pose generator.
 
@@ -582,9 +681,13 @@ class xray_simulator:
         Args:
             pose_generator: Iterator yielding Pose objects or dicts.
             max_frames: Maximum number of frames to generate (None = unlimited).
+            absorbers: Yields the absorbers of each frame, as in :meth:`render_frame`.
 
         Yields:
             Frame objects as they are rendered.
+
+        Raises:
+            ValueError: If ``absorbers`` ends before the poses do.
 
         Example:
             >>> def pose_gen():
@@ -601,6 +704,7 @@ class xray_simulator:
 
         frame_idx = 0
         state = PersistenceState()
+        per_frame = None if absorbers is None else iter(absorbers)
 
         for pose_data in pose_generator:
             if max_frames is not None and frame_idx >= max_frames:
@@ -612,7 +716,10 @@ class xray_simulator:
                 pose = Pose.from_dict(pose_data)
 
             self._check_view_frame(pose)
-            frame = self._render_pose(pose, frame_idx=frame_idx, state=state)
+            extra: Iterable[Absorber] | None = () if per_frame is None else next(per_frame, None)
+            if extra is None:
+                raise ValueError(f"absorbers ended at frame {frame_idx}, before the poses")
+            frame = self._render_pose(pose, frame_idx=frame_idx, state=state, absorbers=extra)
             self._autosave(frame)
 
             yield frame
@@ -696,6 +803,7 @@ class xray_simulator:
         image: np.ndarray,
         seed_offset: int = 0,
         state: PersistenceState | None = None,
+        mas: float | None = None,
     ) -> np.ndarray:
         """Apply realism post-processing to a frame, in intensity units."""
         from xray_simulator.rendering.realism import RealismConfig, apply_realism
@@ -719,7 +827,7 @@ class xray_simulator:
             persistence=cfg.persistence,
             sharpen_amount=cfg.sharpen_amount,
             sharpen_sigma_px=cfg.sharpen_sigma_px,
-            tube_photons=self._tube_photons,
+            tube_photons=0.0 if mas is None else self._photons_per_mas * mas / self._config.physics.i0,
             **scatter,
         )
 
@@ -794,7 +902,7 @@ class xray_simulator:
             ValueError: If the measured frame has no attenuation range to fit.
         """
         pose = pose or Pose.ap()
-        intensity = self._renderer.render(pose.rotation, pose.translation)
+        intensity = self._render_intensity(pose)
         self._display = calibrate_display(
             intensity,
             self._display,
@@ -820,7 +928,17 @@ class xray_simulator:
 
     @property
     def renderer(self):
-        """Return the underlying SlangDiffDRRRenderer."""
+        """Return the underlying SlangDiffDRRRenderer, for batches, tensors and gradients.
+
+        Raises:
+            RuntimeError: With ``energy_dependent``, which these do not support: a frame then
+                combines one render per material.
+        """
+        if self._config.physics.energy_dependent:
+            raise RuntimeError(
+                "energy_dependent frames combine one render per material, so there is no single renderer "
+                "for batches, tensors or gradients; use render_frame, render_cine or stream"
+            )
         return self._renderer
 
     def __repr__(self) -> str:

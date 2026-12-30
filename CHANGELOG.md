@@ -10,7 +10,14 @@
 - Added X-ray tube settings to the X-ray simulator: `beam.kvp`, `beam.mas` and
   `beam.filtration_mm_al`. With realism enabled they set the quantum noise from the photons
   that reach each detector pixel, in place of `poisson_photons`. Not set by default, which
-  leaves images unchanged. `kvp` does not change tissue contrast
+  leaves images unchanged
+- Added energy-dependent attenuation to the X-ray simulator: with `beam.energy_dependent`, soft
+  tissue, bone, iodine and catheter follow the tube spectrum, so contrast falls as `beam.kvp`
+  rises. Needs a volume preprocessed with the `physical` HU-to-μ preset. Off by default
+- Added automatic exposure control, `beam.aec_target_photons` with `beam.aec_max_mas`, in place of
+  a fixed `beam.mas`; `Frame.mas` holds the exposure of each frame
+- `render_frame()`, `render_cine()` and `stream()` take `absorbers`, such as a catheter or a
+  contrast-filled vessel, and attenuate the beam before scatter, noise and exposure control
 
 - `CatheterAttenuation.line_integral_batch` integrates many catheters, each along its own projection, in one kernel launch and one upload, for a simulator rendering one frame per environment.
 

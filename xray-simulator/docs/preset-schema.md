@@ -48,9 +48,9 @@ any of these files through `--config`.
 | API | Result and behavior |
 | --- | --- |
 | `SimulatorConfig.from_preset(path)` | Read a UTF-8 `.json`, `.yaml`, or `.yml` file, validate it, fill v1 defaults, and return a `SimulatorConfig`. |
-| `config.save_preset(path)` | Validate the configuration, write all settings including defaults (the optional detector, tube, scatter, persistence and sharpening fields only when set), and return an absolute `Path`. |
+| `config.save_preset(path)` | Validate the configuration, write all settings including defaults (the optional detector, tube, exposure control, scatter, persistence and sharpening fields only when set), and return an absolute `Path`. |
 | `SimulatorConfig.from_dict(data)` | Validate a JSON-compatible dictionary and fill defaults without modifying the input. |
-| `config.to_dict()` | Return a fresh JSON-compatible dictionary with all fields explicit, except `detector.pixel_spacing_y_mm`, `detector.principal_point_px` and the tube, scatter, persistence and sharpening fields, which appear only when set; display windows are arrays. |
+| `config.to_dict()` | Return a fresh JSON-compatible dictionary with all fields explicit, except `detector.pixel_spacing_y_mm`, `detector.principal_point_px` and the tube, exposure control, scatter, persistence and sharpening fields, which appear only when set; display windows are arrays. |
 | `xray_simulator.get_preset_schema()` | Return a fresh dictionary containing the bundled v1 schema, also available in installed wheels. |
 
 Paths accept `str` or `pathlib.Path`. File APIs select JSON or YAML from the
@@ -134,9 +134,12 @@ this schema. Future incompatible formats must use a new schema version.
 | --- | --- | --- | --- |
 | `i0` | Number > 0 | `1.0` | Unattenuated intensity, in arbitrary intensity units. |
 | `step_mm` | Number > 0 | `0.5` | Ray-marching integration step in millimeters. Smaller steps increase sampling work. |
-| `kvp` | 40 ≤ number ≤ 150, or `null` | `null` | Tube voltage in kV. Set together with `mas`. |
-| `mas` | Number > 0, or `null` | `null` | Tube current-time product of one frame, in mAs. Set together with `kvp`. |
-| `filtration_mm_al` | 0.5 ≤ number ≤ 50 | `2.5` | Total tube filtration, in mm of aluminum. A value other than the default needs `kvp` and `mas`. |
+| `kvp` | 40 ≤ number ≤ 150, or `null` | `null` | Tube voltage in kV. Set together with `mas` or `aec_target_photons`; with `energy_dependent` it may stand alone. |
+| `mas` | Number > 0, or `null` | `null` | Tube current-time product of one frame, in mAs. Needs `kvp`. |
+| `filtration_mm_al` | 0.5 ≤ number ≤ 50 | `2.5` | Total tube filtration, in mm of aluminum. A value other than the default needs `kvp`. |
+| `energy_dependent` | Boolean | `false` | Attenuate each material along the tube spectrum, so contrast depends on `kvp`. Needs `kvp` and the `physical` HU-to-μ preset. |
+| `aec_target_photons` | Number > 0, or `null` | `null` | Automatic exposure control in place of `mas`: mean photons per pixel behind the tissue in the image center. Set together with `aec_max_mas`. |
+| `aec_max_mas` | Number > 0, or `null` | `null` | Highest mAs per frame the exposure control may use. |
 
 `kvp`, `mas` and `filtration_mm_al` describe the X-ray tube. With realism enabled, they set
 the quantum noise: the tube spectrum gives the photons that reach each detector pixel with
@@ -149,8 +152,9 @@ settings replace `poisson_photons`; setting both is an error.
 
 - The mean intensity does not change: it stays with `i0`, which is not a dose or tube-voltage
   setting. At very low counts the display range can clip the noise, which shifts the displayed mean.
-- `kvp` and `filtration_mm_al` change the photon count and the beam quality, not the contrast
-  of tissue, bone or iodine: the attenuation still comes from the HU-to-μ mapping.
+- Without `energy_dependent`, `kvp` and `filtration_mm_al` change the photon count and the beam
+  quality, not the contrast of tissue, bone or iodine: the attenuation comes from the HU-to-μ
+  mapping alone.
 - The tube has a tungsten anode with a 12° angle and constant potential. The central-ray value
   is used for the whole detector, without heel effect. The detector is ideal: it counts every
   photon, so real noise is higher at the same `mas`.
@@ -159,6 +163,42 @@ settings replace `poisson_photons`; setting both is an error.
 `tube_spectrum()` and `half_value_layer_mm_al()`. The half-value layers agree within 5% with
 the ones NIST measured for its M40 to M120 beams (procedure RPD-P-03, version 4.70). The
 absolute photon count comes from the SpekPy model and was not compared with a measurement.
+
+#### Energy-dependent attenuation
+
+With `energy_dependent`, each frame sums over the tube spectrum, and every material follows its
+own NIST mass attenuation curve. Contrast then falls as `kvp` rises, bone hardens the beam, and
+iodine is most visible when the spectrum lies just above its K-edge at 33.2 keV. 10 mm of
+cortical bone in 200 mm of water has this contrast behind 2.5 mm of aluminum:
+
+| | 60 kV | 80 kV | 100 kV | 120 kV |
+| --- | ---: | ---: | ---: | ---: |
+| `energy_dependent: true` | 53.5% | 41.2% | 34.7% | 30.9% |
+| `energy_dependent: false`, `physical` | 32.9% | 32.9% | 32.9% | 32.9% |
+
+- The volume is split into soft tissue and bone along the `physical` curve: soft tissue up to
+  0 HU, a mixture up to 1500 HU, bone above. Soft tissue attenuates like water of the same
+  density. Iodine or metal inside the scan cannot be told apart from bone and counts as bone; add
+  them as [absorbers](../README.md#extra-absorbers-and-vessel-contrast) instead, which name their
+  material.
+- Every material keeps its attenuation at 60 keV, the energy of the `physical` curve. The
+  spectrum is reduced to a few energies that reproduce its transmission within 0.2% on the paths
+  they are fitted to.
+- Open beam stays at `i0`: `kvp` and `mas` change contrast and noise, not the brightness of air.
+- A frame renders the volume twice, once per tissue, and sums the spectrum on the CPU, so it
+  takes longer. `render_batch`, tensors and gradients are not supported; `simulator.renderer`
+  raises an error.
+- `mas` may stay `null`, which gives an image without quantum noise.
+
+#### Automatic exposure control
+
+`aec_target_photons` and `aec_max_mas` replace a fixed `mas`. Each frame gets the mAs at which
+that many photons per pixel, on average, pass the tissue in the central fifth of the detector's
+width and height. Pixels that transmit 99% or more are open beam and do not count. If the center
+holds no tissue, all tissue in the frame counts. The exposure stops at `aec_max_mas`, where a
+thick patient gets a noisier image. `Frame.mas` holds the exposure used. It is chosen for each
+frame alone, from the primary signal before scatter, and does not change `kvp`. It works with and
+without `energy_dependent`.
 
 Volume paths, patient orientation, acquisition poses, and cine timing are supplied
 through their existing APIs separately from a configuration preset. HU-to-μ mapping
@@ -206,7 +246,7 @@ mapping follows realism. When disabled, all realism operations are skipped.
 | `enabled` | Boolean | `false` | Enable this stage. |
 | `gain` | Number ≥ 0 | `1.0` | Intensity multiplier. |
 | `bias` | Number | `0.0` | Offset in intensity units. |
-| `poisson_photons` | Number ≥ 0 | `0.0` | Expected photon count at intensity **1**, not at `i0`; zero disables Poisson noise. Not combinable with `beam.kvp` and `beam.mas`. |
+| `poisson_photons` | Number ≥ 0 | `0.0` | Expected photon count at intensity **1**, not at `i0`; zero disables Poisson noise. Not combinable with `beam.mas` or `beam.aec_target_photons`. |
 | `gaussian_sigma` | Number ≥ 0 | `0.0` | Additive noise standard deviation in intensity units; zero disables it. |
 | `blur_sigma_px` | Number ≥ 0 | `0.0` | Gaussian blur standard deviation in pixels; zero disables it. |
 | `seed` | Integer ≥ 0 or `null` | `0` | Random seed, or fresh randomness when null. |
@@ -222,7 +262,7 @@ Scatter mixes the primary image `P` with a broad blur of itself,
 structures fill in. The fraction holds for the whole frame; in a shadow, where little of
 the primary beam is left, the scatter share is higher. The total signal is held constant (within 0.2%),
 as exposure control does, so a flat field and the display range do not move. With the tube
-settings, `mas` therefore stands for the exposure of primary and scatter together: raising
+settings, the exposure therefore stands for the exposure of primary and scatter together: raising
 `scatter_fraction` trades primary photons for scattered ones and adds none. The frame is
 mirrored at the detector border. This is an approximation: the haze does
 not depend on patient thickness, beam energy or an antiscatter grid, and the default

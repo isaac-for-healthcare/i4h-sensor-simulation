@@ -45,6 +45,18 @@ class Absorber(Protocol):
         ...
 
 
+@runtime_checkable
+class SpectralAbsorber(Absorber, Protocol):
+    """An absorber that also names its materials, as ``XrayPhysics.energy_dependent`` needs."""
+
+    def attenuation_by_material(self, rays: DetectorRays) -> dict[str, np.ndarray]:
+        """Return the line integral at 60 keV of each material, shaped as :meth:`line_integral`.
+
+        The keys are names from :data:`xray_simulator.spectral.MATERIALS`.
+        """
+        ...
+
+
 def composite(transmission: Any, absorbers: Iterable[Absorber], rays: DetectorRays) -> Any:
     """Attenuate ``transmission`` by every absorber along ``rays``.
 
@@ -72,4 +84,4 @@ def composite(transmission: Any, absorbers: Iterable[Absorber], rays: DetectorRa
     return transmission * np.exp(-total)
 
 
-__all__ = ["Absorber", "composite"]
+__all__ = ["Absorber", "SpectralAbsorber", "composite"]

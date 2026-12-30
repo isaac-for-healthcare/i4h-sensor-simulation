@@ -182,9 +182,17 @@ class XrayPhysics:
             enabled, the quantum noise follows from the photons that reach each pixel, see
             :func:`xray_simulator.beam.photons_per_pixel`. Brightness stays with ``i0``.
         filtration_mm_al: Total filtration of the tube, in mm of aluminum, from 0.5 to 50.
+        energy_dependent: If True, the attenuation of soft tissue, bone, contrast and catheter
+            follows the tube spectrum, so contrast falls as ``kvp`` rises. Needs ``kvp`` and a
+            volume preprocessed with the ``physical`` HU to μ preset. ``mas`` may then stay
+            None for an image without quantum noise.
+        aec_target_photons: Automatic exposure control, instead of ``mas``: each frame gets the
+            mAs at which this many photons per pixel, on average, pass the tissue in the image
+            center. Set together with ``kvp`` and ``aec_max_mas``.
+        aec_max_mas: Highest mAs the exposure control may use for one frame.
 
-    ``kvp`` sets the photon count and the beam quality. It does not change the attenuation of
-    the volume, which comes from the HU to μ mapping.
+    Without ``energy_dependent``, ``kvp`` sets the photon count and the beam quality only; the
+    attenuation of the volume comes from the HU to μ mapping.
 
     Raises:
         ValueError: If a tube setting is out of range or set without the others it needs.
@@ -197,21 +205,39 @@ class XrayPhysics:
     kvp: float | None = None
     mas: float | None = None
     filtration_mm_al: float = 2.5
+    energy_dependent: bool = False
+    aec_target_photons: float | None = None
+    aec_max_mas: float | None = None
+
+    @property
+    def counts_photons(self) -> bool:
+        """Whether an exposure is set, fixed or automatic, which gives the quantum noise."""
+        return self.mas is not None or self.aec_target_photons is not None
 
     def __post_init__(self) -> None:
-        if (self.kvp is None) != (self.mas is None):
-            raise ValueError("kvp and mas must be set together")
+        if self.energy_dependent and self.kvp is None:
+            raise ValueError("energy_dependent needs kvp")
+        if (self.aec_target_photons is None) != (self.aec_max_mas is None):
+            raise ValueError("aec_target_photons and aec_max_mas must be set together")
+        if self.aec_target_photons is not None and self.mas is not None:
+            raise ValueError("aec_target_photons replaces mas; set only one of them")
+        if self.aec_target_photons is not None and self.kvp is None:
+            raise ValueError("aec_target_photons needs kvp")
+        if (self.kvp is None) != (not self.counts_photons) and not self.energy_dependent:
+            raise ValueError("kvp must be set together with mas or aec_target_photons")
         # Written so that NaN fails every check.
         if not 0.5 <= self.filtration_mm_al <= 50.0:
             raise ValueError(f"filtration_mm_al must be from 0.5 to 50, got {self.filtration_mm_al}")
-        if self.kvp is None or self.mas is None:
+        if self.kvp is None:
             if self.filtration_mm_al != XrayPhysics.filtration_mm_al:
-                raise ValueError("filtration_mm_al has no effect without kvp and mas")
+                raise ValueError("filtration_mm_al has no effect without kvp")
             return
         if not 40.0 <= self.kvp <= 150.0:
             raise ValueError(f"kvp must be from 40 to 150, got {self.kvp}")
-        if not 0.0 < self.mas < math.inf:
-            raise ValueError(f"mas must be finite and positive, got {self.mas}")
+        for name in ("mas", "aec_target_photons", "aec_max_mas"):
+            value = getattr(self, name)
+            if value is not None and not 0.0 < value < math.inf:
+                raise ValueError(f"{name} must be finite and positive, got {value}")
         if not 0.0 < self.i0 < math.inf:
             raise ValueError(f"i0 must be finite and positive with kvp and mas, got {self.i0}")
 
@@ -819,8 +845,8 @@ class SimulatorConfig:
     preprocessing: PreprocessingSettings = field(default_factory=PreprocessingSettings)
 
     def __post_init__(self) -> None:
-        if self.physics.mas is not None and self.realism.poisson_photons > 0.0:
-            raise ValueError("poisson_photons cannot be combined with kvp and mas, which give the photon count")
+        if self.physics.counts_photons and self.realism.poisson_photons > 0.0:
+            raise ValueError("poisson_photons cannot be combined with mas or aec_target_photons, which give the photon count")
 
     @classmethod
     def for_appearance(cls, preset: str, **kwargs) -> "SimulatorConfig":

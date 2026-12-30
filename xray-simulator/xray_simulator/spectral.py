@@ -1,0 +1,184 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+
+# http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Energy-dependent attenuation: one frame from a whole tube spectrum.
+
+The attenuation of a material changes with the photon energy, each material in its own way.
+Every material is described here by its line integral at 60 keV, the energy of the
+``physical`` HU-to-μ curve, and by the ratio of its NIST mass attenuation coefficient at other
+energies to the one at 60 keV. At 60 keV the result is therefore the image the simulator
+renders without this module.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from functools import lru_cache
+from importlib.resources import files
+from typing import Any
+
+import numpy as np
+
+from .beam import tube_spectrum
+from .config import PHYSICAL
+from .volume import PreprocessedVolume
+
+REFERENCE_ENERGY_KEV = 60.0
+
+# Weight shares of the elements or compounds of the tables in each material. Soft tissue
+# attenuates like water of the same density, nitinol is about 55% nickel by weight.
+_COMPOSITION = {
+    "soft_tissue": {"water": 1.0},
+    "bone": {"cortical_bone": 1.0},
+    "iodine": {"iodine": 1.0},
+    "nitinol": {"nickel": 0.55, "titanium": 0.45},
+    "tungsten": {"tungsten": 1.0},
+}
+MATERIALS = tuple(_COMPOSITION)
+
+# Longest path of each material that the reduced spectrum is fitted for, as line integral at
+# 60 keV: about 60 cm of soft tissue and 13 cm of bone.
+_FIT_RANGE = {"soft_tissue": 12.0, "bone": 8.0, "iodine": 5.0, "nitinol": 3.0, "tungsten": 8.0}
+_FIT_TOLERANCE = 2e-3
+
+
+@lru_cache(maxsize=1)
+def _tables() -> dict[str, np.ndarray]:
+    text = files("xray_simulator").joinpath("data/mass_attenuation.csv").read_text(encoding="utf-8")
+    rows: dict[str, list[tuple[float, float]]] = {}
+    for line in [line for line in text.splitlines() if not line.startswith("#")][1:]:
+        name, energy, value = line.split(",")
+        rows.setdefault(name, []).append((float(energy), float(value)))
+    return {name: np.log(np.array(table)) for name, table in rows.items()}
+
+
+def mass_attenuation_cm2_per_g(material: str, energy_kev: Any) -> np.ndarray:
+    """Return the NIST mass attenuation coefficient of a material, interpolated log-log.
+
+    Args:
+        material: One of :data:`MATERIALS`.
+        energy_kev: Photon energies in keV, from 1 to 200.
+
+    Raises:
+        ValueError: If the material is unknown or an energy is outside the tables.
+    """
+    if material not in _COMPOSITION:
+        raise ValueError(f"unknown material {material!r}; choose from {', '.join(MATERIALS)}")
+    energy = np.asarray(energy_kev, dtype=np.float64)
+    if not np.all((energy >= 1.0) & (energy <= 200.0)):
+        raise ValueError("energy_kev must be from 1 to 200")
+    total = np.zeros(energy.shape)
+    for name, share in _COMPOSITION[material].items():
+        table = _tables()[name]
+        total += share * np.exp(np.interp(np.log(energy), table[:, 0], table[:, 1]))
+    return total
+
+
+def _relative_attenuation(material: str, energy_kev: np.ndarray) -> np.ndarray:
+    return mass_attenuation_cm2_per_g(material, energy_kev) / mass_attenuation_cm2_per_g(material, REFERENCE_ENERGY_KEV)
+
+
+def split_soft_tissue_and_bone(volume: PreprocessedVolume) -> tuple[np.ndarray, np.ndarray]:
+    """Split a volume into its soft tissue and bone attenuation at 60 keV, which add up to it.
+
+    Below the water point of the ``physical`` curve a voxel is soft tissue of lower density,
+    between water and cortical bone it is a mixture, and above it is denser bone. Iodine or
+    metal that is part of the scan cannot be told apart from bone and counts as bone.
+
+    Raises:
+        ValueError: If the volume was not preprocessed with the ``physical`` curve.
+    """
+    mapping = volume.metadata.hu_to_mu or {}
+    points = np.asarray(mapping.get("control_points") or np.empty((0, 2)), dtype=np.float64)
+    physical = np.asarray(PHYSICAL.points)
+    if points.shape != physical.shape or not np.allclose(points, physical, rtol=1e-6, atol=0.0):
+        raise ValueError(
+            "energy_dependent needs a volume preprocessed with the 'physical' HU-to-mu preset, "
+            "the only curve with known materials at a known energy"
+        )
+    water, bone = (np.float32(mu) for _, mu in PHYSICAL.points[1:3])
+    mu = volume.mu_volume
+    share = np.clip((mu - water) / (bone - water), 0.0, 1.0)
+    soft_tissue = np.where(mu <= water, mu, (1.0 - share) * water).astype(np.float32)
+    return soft_tissue, (mu - soft_tissue).astype(np.float32)
+
+
+@lru_cache(maxsize=32)
+def reduced_spectrum(
+    kvp: float, filtration_mm_al: float, materials: tuple[str, ...]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return a few energies that stand for the whole spectrum behind the given materials.
+
+    Summing over every 1 keV bin costs too much per frame. This picks bins one by one, each
+    time the one that explains most of what is still missing, and fits positive weights until
+    the transmission of the full spectrum is met within 0.2% on a set of sample paths.
+
+    Returns:
+        Energies in keV and their weights, which sum to 1.
+    """
+    from scipy.optimize import nnls
+
+    energies, photons = tube_spectrum(kvp, filtration_mm_al)
+    energies, photons = energies[photons > 0], photons[photons > 0]
+    photons = photons / photons.sum()
+    ratios = np.array([_relative_attenuation(name, energies) for name in materials])
+    limits = np.array([_FIT_RANGE[name] for name in materials])
+
+    rng = np.random.default_rng(0)
+    # Thin paths matter most; a path may also miss a material.
+    paths = rng.random((2000, len(materials))) ** 2 * limits * (rng.random((2000, len(materials))) < 0.7)
+    paths = paths[paths.sum(axis=1) <= 14.0]
+    transmission = np.exp(-paths @ ratios)
+    # Relative errors, and one strong row for the weights to sum to 1.
+    system = np.vstack([transmission / (transmission @ photons)[:, None], np.full(energies.size, 30.0)])
+    target = np.append(np.ones(len(paths)), 30.0)
+    size = np.linalg.norm(system, axis=0)
+    chosen: list[int] = []
+    weights = np.empty(0)
+    missing = target
+    while np.abs(missing[:-1]).max() > _FIT_TOLERANCE:
+        if len(chosen) == min(40, energies.size):
+            return energies, photons
+        gain = system.T @ missing / size
+        gain[chosen] = -np.inf
+        chosen.append(int(gain.argmax()))
+        weights, _ = nnls(system[:, chosen], target)
+        chosen = [index for index, weight in zip(chosen, weights) if weight > 0.0]
+        weights = weights[weights > 0.0]
+        missing = target - system[:, chosen] @ weights
+    return energies[chosen], weights / weights.sum()
+
+
+def spectral_transmission(
+    line_integrals: Mapping[str, np.ndarray], kvp: float, filtration_mm_al: float
+) -> np.ndarray:
+    """Return the share of the tube's photons that pass the materials, per pixel.
+
+    Args:
+        line_integrals: For each material its line integral at 60 keV, all of one shape.
+        kvp: Tube voltage in kV.
+        filtration_mm_al: Total filtration in mm of aluminum.
+    """
+    names = tuple(sorted(line_integrals))
+    energies, weights = reduced_spectrum(float(kvp), float(filtration_mm_al), names)
+    ratios = np.array([_relative_attenuation(name, energies) for name in names], dtype=np.float32)
+    paths = [np.asarray(line_integrals[name], dtype=np.float32) for name in names]
+    total = np.zeros(np.broadcast_shapes(*(path.shape for path in paths)), dtype=np.float32)
+    for index, weight in enumerate(weights.astype(np.float32)):
+        exponent = np.zeros_like(total)
+        for path, ratio in zip(paths, ratios[:, index]):
+            exponent -= ratio * path
+        total += weight * np.exp(exponent, out=exponent)
+    return total

@@ -44,9 +44,11 @@ class VesselState:
         radii_mm: Lumen radius per node, ``(envs, nodes)`` or ``(nodes,)`` when undeformed.
         mu_per_mm: Attenuation the contrast adds over the carve's fill, per node, ``(envs,
             nodes)`` or ``(nodes,)``. Supplied by the transport model.
+        iodine_mu_per_mm: The same contrast as attenuation of its iodine at 60 keV, shaped as
+            ``mu_per_mm``, for ``XrayPhysics.energy_dependent``. ``None`` takes ``mu_per_mm``.
 
-    When ``points_mm`` is a torch tensor the state stays on its device: ``radii_mm`` and
-    ``mu_per_mm`` are moved there too, and ``edges`` stays a host array because the topology is
+    When ``points_mm`` is a torch tensor the state stays on its device: the values per
+    node are moved there too, and ``edges`` stays a host array because the topology is
     fixed and read once.
     """
 
@@ -54,11 +56,16 @@ class VesselState:
     edges: np.ndarray
     radii_mm: np.ndarray
     mu_per_mm: np.ndarray
+    iodine_mu_per_mm: np.ndarray | None = None
 
     @property
     def on_device(self) -> bool:
         """Whether the geometry is held as torch tensors rather than numpy."""
         return is_device_array(self.points_mm)
+
+    def _per_node(self) -> tuple[str, ...]:
+        names = ("radii_mm", "mu_per_mm")
+        return names if self.iodine_mu_per_mm is None else (*names, "iodine_mu_per_mm")
 
     def __post_init__(self) -> None:
         if is_device_array(self.points_mm):
@@ -73,7 +80,7 @@ class VesselState:
             raise ValueError(f"edges index outside the {nodes} supplied nodes")
         object.__setattr__(self, "points_mm", points)
         object.__setattr__(self, "edges", edges)
-        for name in ("radii_mm", "mu_per_mm"):
+        for name in self._per_node():
             values = np.asarray(getattr(self, name), dtype=np.float32)
             # Length-checked before broadcasting, so a wrong-sized array reports which field is
             # wrong rather than letting numpy's remapped-shape message surface instead.
@@ -95,7 +102,7 @@ class VesselState:
             raise ValueError(f"edges index outside the {nodes} supplied nodes")
         object.__setattr__(self, "points_mm", points)
         object.__setattr__(self, "edges", edges)
-        for name in ("radii_mm", "mu_per_mm"):
+        for name in self._per_node():
             values = torch.as_tensor(getattr(self, name), dtype=torch.float32, device=points.device)
             if values.ndim == 1 and len(values) == nodes:
                 values = values.expand(envs, nodes)

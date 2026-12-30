@@ -33,7 +33,7 @@ Requires ``warp-lang`` (the ``warp`` extra).
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -203,6 +203,7 @@ class CatheterAttenuation:
         self._device = wp.get_device(device)
         self._line_integral: wp.array | None = None
         self._batch_line_integral: wp.array | None = None
+        self._parts: dict[str, CatheterAttenuation] | None = None
 
     @property
     def material(self) -> CatheterMaterial:
@@ -347,6 +348,22 @@ class CatheterAttenuation:
             )
         return read_out(buffer, as_torch=as_torch)
 
+    def attenuation_by_material(
+        self, points_mm: np.ndarray, radius_mm: float, rays: DetectorRays
+    ) -> dict[str, np.ndarray]:
+        """Return the line integral of the nitinol shaft and of the tungsten marker apart.
+
+        The coefficients of :class:`CatheterMaterial` are taken as the values at 60 keV. The
+        two parts add up to :meth:`line_integral`.
+        """
+        if self._parts is None:
+            device = str(self._device)
+            self._parts = {
+                "nitinol": CatheterAttenuation(replace(self._material, tip_mu_per_mm=0.0), device=device),
+                "tungsten": CatheterAttenuation(replace(self._material, shaft_mu_per_mm=0.0), device=device),
+            }
+        return {name: part.line_integral(points_mm, radius_mm, rays) for name, part in self._parts.items()}
+
     def posed(self, points_mm: np.ndarray, radius_mm: float) -> PosedCatheter:
         """This frame's catheter as an :class:`~xray_simulator.absorbers.Absorber`."""
         return PosedCatheter(self, np.asarray(points_mm, dtype=np.float32), float(radius_mm))
@@ -374,6 +391,9 @@ class PosedCatheter:
 
     def line_integral(self, rays: DetectorRays, *, as_torch: bool = False) -> Any:
         return self.attenuation.line_integral(self.points_mm, self.radius_mm, rays, as_torch=as_torch)
+
+    def attenuation_by_material(self, rays: DetectorRays) -> dict[str, np.ndarray]:
+        return self.attenuation.attenuation_by_material(self.points_mm, self.radius_mm, rays)
 
 
 __all__ = ["CatheterAttenuation", "CatheterMaterial", "PosedCatheter"]

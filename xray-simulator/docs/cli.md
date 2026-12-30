@@ -66,6 +66,8 @@ phantom is already labeled LPS.
 | Enable intensity effects | `post_processing.realism.enabled` |
 | Incident intensity and sampling | `beam.i0`, `beam.step_mm` |
 | Tube voltage, exposure and filtration | `beam.kvp`, `beam.mas`, `beam.filtration_mm_al` |
+| Contrast that follows the tube spectrum | `beam.energy_dependent` |
+| Automatic exposure control | `beam.aec_target_photons`, `beam.aec_max_mas` |
 | Geometry | `geometry.source_to_detector_mm`, `geometry.source_to_isocenter_mm` |
 | Detector | `detector.width_px`, `detector.height_px`, `detector.pixel_spacing_mm`, `pixel_spacing_y_mm`, `principal_point_px` |
 | HU clipping and transfer function | `preprocessing.clip_hu`, `hu_clip_min`, `hu_clip_max`, `hu_to_mu` |
@@ -74,8 +76,8 @@ phantom is already labeled LPS.
 Set `realism.enabled: true` to apply scatter, the photon noise of the tube settings,
 gain/bias, Poisson noise, Gaussian noise, blur, persistence, then sharpening before display mapping. The same explicit enable flag
 applies in the API and launcher. `i0` is an uncalibrated intensity surrogate. The effects
-are approximations, not a calibrated detector model; physical detector ADC,
-patient dose and automatic exposure control are not implemented. See the [schema reference](preset-schema.md)
+are approximations, not a calibrated detector model; physical detector ADC and
+patient dose are not implemented. See the [schema reference](preset-schema.md)
 for all fields, units, defaults, and validation rules.
 
 ## Launcher controls

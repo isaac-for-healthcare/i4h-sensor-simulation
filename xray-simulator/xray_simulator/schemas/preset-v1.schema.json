@@ -46,7 +46,7 @@
           "minimum": 40,
           "maximum": 150,
           "default": null,
-          "description": "Tube voltage in kV, set together with mas; null for both leaves the tube out."
+          "description": "Tube voltage in kV, set together with mas or aec_target_photons; null leaves the tube out."
         },
         "mas": {
           "type": ["number", "null"],
@@ -59,7 +59,24 @@
           "minimum": 0.5,
           "maximum": 50,
           "default": 2.5,
-          "description": "Total tube filtration in millimeters of aluminum. Needs kvp and mas."
+          "description": "Total tube filtration in millimeters of aluminum. Needs kvp."
+        },
+        "energy_dependent": {
+          "type": "boolean",
+          "default": false,
+          "description": "Attenuate each material along the tube spectrum, so contrast depends on kvp. Needs kvp and the physical HU-to-mu preset."
+        },
+        "aec_target_photons": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "default": null,
+          "description": "Automatic exposure control in place of mas: mean photons per pixel behind the tissue in the image center. Set together with aec_max_mas."
+        },
+        "aec_max_mas": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "default": null,
+          "description": "Highest mAs per frame the automatic exposure control may use."
         }
       }
     },

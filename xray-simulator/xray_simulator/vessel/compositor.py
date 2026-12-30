@@ -30,6 +30,7 @@ from typing import Any
 import numpy as np
 
 from ..absorbers.rays import DetectorRays
+from ..spectral import REFERENCE_ENERGY_KEV, mass_attenuation_cm2_per_g
 from .attenuation import PosedVessel, VesselAttenuation
 from .carve import CarveResult, carve_lumen, node_contrast_mu_per_mm
 from .centerline import VesselTree
@@ -162,17 +163,13 @@ class VesselContrast:
         else:
             points_mm = rest.points_mm
         mu_per_mm = rest.mu_per_mm
+        iodine_mu_per_mm = None
         if concentration_mg_per_ml is not None:
-            mu_per_mm = self.mu_excess(concentration_mg_per_ml).astype(np.float32)
-            if rest.on_device:
-                import torch
-
-                # From pinned memory without blocking, so a frame's host-side concentration does
-                # not stall the device the way a pageable copy would.
-                host = torch.from_numpy(np.ascontiguousarray(mu_per_mm))
-                if rest.points_mm.is_cuda:
-                    host = host.pin_memory()
-                mu_per_mm = host.to(rest.points_mm.device, non_blocking=True)
+            mu_per_mm = self._beside(rest, self.mu_excess(concentration_mg_per_ml))
+            # mg/mL times cm^2/g is 1e-3 per cm, or 1e-4 per mm. Not limited by the HU range of
+            # the curve, which ends near 120 mg I/mL.
+            per_mg = 1e-4 * float(mass_attenuation_cm2_per_g("iodine", REFERENCE_ENERGY_KEV))
+            iodine_mu_per_mm = self._beside(rest, per_mg * np.asarray(concentration_mg_per_ml, dtype=np.float64))
         # Either input can carry the environment count: a batched concentration with no
         # displacement still needs the resting geometry repeated to match it.
         envs = max(points_mm.shape[0], mu_per_mm.shape[0] if mu_per_mm.ndim == 2 else 1)
@@ -182,8 +179,25 @@ class VesselContrast:
             points_mm = _broadcast(points_mm, (envs, *points_mm.shape[1:]))
         if mu_per_mm.ndim == 2 and mu_per_mm.shape[0] != envs:
             mu_per_mm = _broadcast(mu_per_mm, (envs, mu_per_mm.shape[1]))
+            if iodine_mu_per_mm is not None:
+                iodine_mu_per_mm = _broadcast(iodine_mu_per_mm, (envs, iodine_mu_per_mm.shape[1]))
         radii_mm = _broadcast(rest.radii_mm[:1], (envs, rest.radii_mm.shape[1]))
-        return replace(rest, points_mm=points_mm, radii_mm=radii_mm, mu_per_mm=mu_per_mm)
+        return replace(rest, points_mm=points_mm, radii_mm=radii_mm, mu_per_mm=mu_per_mm, iodine_mu_per_mm=iodine_mu_per_mm)
+
+    @staticmethod
+    def _beside(rest: VesselState, values: np.ndarray) -> Any:
+        """Host values as float32, moved to the device ``rest`` is held on."""
+        values = values.astype(np.float32)
+        if not rest.on_device:
+            return values
+        import torch
+
+        # From pinned memory without blocking, so a frame's host-side concentration does
+        # not stall the device the way a pageable copy would.
+        host = torch.from_numpy(np.ascontiguousarray(values))
+        if rest.points_mm.is_cuda:
+            host = host.pin_memory()
+        return host.to(rest.points_mm.device, non_blocking=True)
 
     def _rest_for(self, device: Any) -> VesselState:
         """The rest state on ``device``, copied there once and reused every frame."""
