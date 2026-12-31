@@ -668,6 +668,334 @@ def test_multi_cube_images_show_the_inner_cubes_for_every_probe(rs):
         assert darker >= 0.001, (key, darker)
 
 
+def render_multi_cube(rs, probes):
+    """Render the probes in order on one new simulator and return every image.
+
+    ``probes`` may be a generator that changes a probe between two frames.
+    """
+    materials = rs.Materials()
+    world = scene_config.build_world(load(MULTI_CUBE_JSON), materials, rs, "mesh")
+    simulator = rs.RaytracingUltrasoundSimulator(world, materials)
+    sim_params = scene_config.build_sim_params(rs)
+    sim_params.enable_cuda_timing = False
+    # The filters under test are the PSFs, so the convolution must run.
+    assert sim_params.conv_psf
+    images = [simulator.simulate(probe, sim_params).copy() for probe in probes]
+    del simulator, world, materials
+    assert all(np.all(np.isfinite(image)) for image in images)
+    return images
+
+
+def shipped_probe(rs, name):
+    return scene_config.build_probes(load(PROBES_JSON), load(MULTI_CUBE_JSON), rs)[name]
+
+
+def linear_probe(rs, **overrides):
+    """Return the shipped linear probe with some keyword arguments replaced."""
+    probe_cfg = {"linear": copy.deepcopy(load(PROBES_JSON)["linear"])}
+    probe_cfg["linear"]["kwargs"].update(overrides)
+    return scene_config.build_probes(probe_cfg, load(MULTI_CUBE_JSON), rs)["linear"]
+
+
+def assert_last_image_matches_a_new_simulator(rs, probes, expected_probe):
+    """The last of ``probes`` must render as ``expected_probe`` does on its own simulator."""
+    switched = render_multi_cube(rs, probes)[-1]
+    fresh = render_multi_cube(rs, [expected_probe])[0]
+    print(f"{100 * np.mean(switched != fresh):.3f} % of pixels differ from a new simulator")
+    np.testing.assert_array_equal(switched, fresh)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("before", "after"), list(itertools.permutations(("curvilinear", "linear", "phased"), 2))
+)
+def test_switching_between_shipped_probes_matches_a_new_simulator(rs, before, after):
+    probes = [shipped_probe(rs, before), shipped_probe(rs, after)]
+    assert_last_image_matches_a_new_simulator(rs, probes, shipped_probe(rs, after))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "steps",
+    [
+        pytest.param([{}, {}], id="unchanged"),
+        pytest.param([{"f_num": 0.5}, {"f_num": 4.0}], id="f_num"),
+        pytest.param([{}, {"speed_of_sound": 1.40}], id="speed_of_sound"),
+        pytest.param([{}, {"frequency": 3.5}], id="frequency"),
+        pytest.param([{}, {"elevational_height": 7.0}], id="elevational_height"),
+        pytest.param([{}, {"num_el_samples": 5}], id="num_el_samples"),
+        # Of the filter inputs, only the element spacing changes.
+        pytest.param([{}, {"width": 25.0}], id="width"),
+        # Same wavelength, so no filter changes, but the attenuation does.
+        pytest.param(
+            [
+                {"frequency": 7.5, "speed_of_sound": 1.5},
+                {"frequency": 7.0, "speed_of_sound": 1.4},
+            ],
+            id="frequency_at_the_same_wavelength",
+        ),
+        # The frequency changes while the elevational filter is not in use.
+        pytest.param(
+            [{}, {"num_el_samples": 1, "frequency": 3.5}, {"frequency": 3.5}],
+            id="frequency_while_one_elevational_sample",
+        ),
+        pytest.param(
+            [
+                {},
+                {"num_el_samples": 1, "elevational_height": 7.0},
+                {"elevational_height": 7.0},
+            ],
+            id="elevational_height_while_one_elevational_sample",
+        ),
+    ],
+)
+def test_changing_a_probe_parameter_matches_a_new_simulator(rs, steps):
+    probes = [linear_probe(rs, **overrides) for overrides in steps]
+    assert_last_image_matches_a_new_simulator(rs, probes, linear_probe(rs, **steps[-1]))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("parameter", "value"), [("speed_of_sound", 1.40), ("frequency", 3.5)])
+def test_probe_setter_between_frames_matches_a_new_simulator(rs, parameter, value):
+    def one_probe_changed_between_frames():
+        probe = linear_probe(rs)
+        yield probe
+        getattr(probe, f"set_{parameter}")(value)
+        yield probe
+
+    assert_last_image_matches_a_new_simulator(
+        rs, one_probe_changed_between_frames(), linear_probe(rs, **{parameter: value})
+    )
+
+
+@pytest.mark.gpu
+def test_switching_to_a_radial_probe_and_back_matches_new_simulators(rs):
+    """A radial probe has no element spacing, so its lateral filter is a one-tap impulse."""
+    linear = linear_probe(rs)
+    radial = rs.RadialProbe(linear.get_pose(), frequency=7.5)
+    assert_last_image_matches_a_new_simulator(rs, [linear, radial], radial)
+    assert_last_image_matches_a_new_simulator(rs, [linear, radial, linear], linear)
+
+
+def elevational_plane_weights(height, num_planes, sigma=2.0):
+    """Return the weight of each plane in the image, from the geometry alone.
+
+    The planes are ``height / num_planes`` mm apart. They are blurred with a normalized Gaussian
+    (``sigma`` in mm, cut at 5 sigma or a little more) and then averaged.
+    """
+    spacing = height / num_planes
+    radius = 5 * int(np.ceil(sigma / spacing))
+    gaussian = np.exp(-0.5 * (np.arange(-radius, radius + 1) * spacing / sigma) ** 2)
+    gaussian /= gaussian.sum()
+    offsets = np.subtract.outer(np.arange(num_planes), np.arange(num_planes))
+    inside = np.abs(offsets) <= radius
+    blur = np.where(inside, gaussian[np.clip(offsets, -radius, radius) + radius], 0.0)
+    return blur.mean(axis=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({}, id="shipped"),
+        pytest.param({"elevational_height": 10.0}, id="height"),
+        pytest.param({"num_el_samples": 20}, id="num_el_samples"),
+        # The planes stay where they are, so their weights must not change.
+        pytest.param({"frequency": 3.5}, id="frequency"),
+        pytest.param({"speed_of_sound": 1.40}, id="speed_of_sound"),
+    ],
+)
+def test_elevational_blur_uses_the_distance_between_the_planes(rs, overrides):
+    """Two equal plates, one seen only by a centre plane and one only by the outermost plane."""
+    kwargs = {**load(PROBES_JSON)["linear"]["kwargs"], **overrides}
+    height, num_planes = kwargs["elevational_height"], kwargs["num_el_samples"]
+    lines, width = kwargs["num_elements_x"], kwargs["width"]
+    planes = (num_planes // 2, num_planes - 1)
+    plate_lines = (lines // 2 - 50, lines // 2 + 50)
+
+    materials = rs.Materials()
+    world = rs.World("water")
+    for line, plane in zip(plate_lines, planes):
+        x = (line / lines - 0.5) * width
+        y = ((plane + 0.5) / num_planes - 0.5) * height
+        size = [0.05, 0.4 * height / num_planes, 1.0]
+        box = scene_config.box_geometry([x, y, 50.0], size)
+        world.add(rs.Mesh(*box, materials.get_index("bone")))
+    simulator = rs.RaytracingUltrasoundSimulator(world, materials)
+    sim_params = scene_config.build_sim_params(rs)
+    sim_params.enable_cuda_timing = False
+    sim_params.use_scattering = False
+    pose = rs.Pose(np.zeros(3, dtype=np.float32), np.zeros(3, dtype=np.float32))
+    result = simulator.simulate_with_metadata(rs.LinearArrayProbe(pose, **kwargs), sim_params)
+
+    raw = np.abs(result["rf_data"])
+    np.testing.assert_array_equal(np.flatnonzero(raw.max(axis=1)), plate_lines)
+    np.testing.assert_array_equal(raw[plate_lines[0]], raw[plate_lines[1]])
+
+    # The scanlines are in dB, and both plates are at the same depth.
+    centre, edge = (result["scanlines"][line].max() for line in plate_lines)
+    weights = elevational_plane_weights(height, num_planes)
+    expected = 20.0 * np.log10(weights[planes[0]] / weights[planes[1]])
+    print(f"centre plane against outermost plane: {centre - edge:.3f} dB, expected {expected:.3f} dB")
+    assert centre - edge == pytest.approx(expected, abs=0.02)
+
+
+@pytest.mark.gpu
+def test_planes_without_elevational_height_give_the_single_plane_image(rs):
+    """With a height of 0 every plane is the same, so the image is the one of a single plane."""
+    pose = shipped_probe(rs, "linear").get_pose()
+    kwargs = {**load(PROBES_JSON)["linear"]["kwargs"], "elevational_height": 0.0}
+    single = rs.LinearArrayProbe(pose, **{**kwargs, "num_el_samples": 1})
+    images = render_multi_cube(rs, [rs.LinearArrayProbe(pose, **kwargs), single])
+    # Compare the displayed range: below it, black pixels hold only rounding noise.
+    planes, one = (np.clip(image, -60.0, 0.0) for image in images)
+    np.testing.assert_allclose(planes, one, atol=0.01)
+
+
+def simulate_thin_plate(rs, probe_class, t_far=180.0, **kwargs):
+    """Return the raw and the processed scanlines (dB) of a thin plate hit only by the centre line."""
+    materials = rs.Materials()
+    world = rs.World("water")
+    box = scene_config.box_geometry([0.0, 0.0, 50.0], [0.05, 10.0, 10.0])
+    world.add(rs.Mesh(*box, materials.get_index("bone")))
+    simulator = rs.RaytracingUltrasoundSimulator(world, materials)
+    sim_params = scene_config.build_sim_params(rs)
+    sim_params.enable_cuda_timing = False
+    sim_params.use_scattering = False
+    sim_params.t_far = t_far
+    pose = rs.Pose(np.zeros(3, dtype=np.float32), np.zeros(3, dtype=np.float32))
+    probe = getattr(rs, probe_class)(pose, **{**kwargs, "num_el_samples": 1})
+    result = simulator.simulate_with_metadata(probe, sim_params)
+    raw = np.abs(result["rf_data"])
+    np.testing.assert_array_equal(np.flatnonzero(raw.max(axis=1)), [kwargs["num_elements_x"] // 2])
+    return raw, result["scanlines"]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("name", "f_num", "overrides"),
+    [
+        pytest.param("curvilinear", 0.7, {}, id="curvilinear"),
+        pytest.param("linear", 1.0, {}, id="linear"),
+        pytest.param("phased", 1.0, {}, id="phased"),
+        pytest.param("linear", 4.0, {}, id="f_num"),
+        pytest.param("linear", 1.0, {"width": 25.0}, id="width"),
+        pytest.param("linear", 1.0, {"speed_of_sound": 1.40}, id="speed_of_sound"),
+    ],
+)
+def test_lateral_blur_has_the_width_of_the_lateral_resolution(rs, name, f_num, overrides):
+    """One line hits the plate; its neighbours show the blur, in steps of the element spacing."""
+    entry = load(PROBES_JSON)[name]
+    kwargs = {**entry["kwargs"], "f_num": f_num, **overrides}
+    lines = kwargs["num_elements_x"]
+    face = kwargs.get("width") or kwargs["radius"] * np.deg2rad(kwargs["sector_angle"])
+    resolution = kwargs.get("speed_of_sound", 1.54) / kwargs["frequency"] * f_num
+
+    raw, scanlines = simulate_thin_plate(rs, entry["class"], **kwargs)
+    centre = lines // 2
+    profile = scanlines[:, raw[centre].argmax()]
+    # Gaussian: ln(peak / value) = distance^2 / (2 sigma^2), here one line to each side.
+    drop = np.log(10.0) / 20.0 * (profile[centre] - profile[[centre - 1, centre + 1]])
+    sigma = face / (lines - 1) / np.sqrt(2.0 * drop)
+    print(f"lateral blur {sigma} mm, lateral resolution {resolution:.4f} mm")
+    np.testing.assert_allclose(sigma, resolution, rtol=0.01)
+
+
+def pulse_envelope_db(wave_length, spacing, half_length):
+    """Return the envelope of the pulse around its peak, in dB.
+
+    The pulse is a cosine with the wavelength of the probe under a Gaussian with a standard
+    deviation of half a wavelength.
+    """
+    x = np.arange(-2048, 2048) * spacing
+    pulse = np.exp(-0.5 * (2.0 * x / wave_length) ** 2) * np.cos(2.0 * np.pi * x / wave_length)
+    spectrum = np.fft.fft(pulse)
+    spectrum[1:2048] *= 2.0
+    spectrum[2049:] = 0.0
+    envelope = np.abs(np.fft.ifft(spectrum))[2048 - half_length : 2048 + half_length + 1]
+    return 20.0 * np.log10(envelope / envelope[half_length])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("t_far", [90.0, 180.0, 270.0])
+@pytest.mark.parametrize(
+    ("name", "speed_of_sound"),
+    [("curvilinear", 1.54), ("linear", 1.54), ("phased", 1.54), ("phased", 1.20)],
+)
+def test_axial_pulse_has_the_same_length_at_every_scan_depth(rs, name, speed_of_sound, t_far):
+    entry = load(PROBES_JSON)[name]
+    kwargs = {**entry["kwargs"], "speed_of_sound": speed_of_sound}
+    wave_length = speed_of_sound / kwargs["frequency"]
+    spacing = t_far / (4096 - 1)
+
+    raw, scanlines = simulate_thin_plate(rs, entry["class"], t_far=t_far, **kwargs)
+    centre = kwargs["num_elements_x"] // 2
+    hit = np.flatnonzero(raw[centre])[0]
+    half = int(wave_length / spacing)
+    measured = scanlines[centre, hit - half : hit + half + 1] - scanlines[centre, hit]
+    expected = pulse_envelope_db(wave_length, spacing, half)
+    print(f"{measured[0]:.2f} dB at {half * spacing:.3f} mm, expected {expected[0]:.2f} dB")
+    np.testing.assert_allclose(measured, expected, atol=0.2)
+
+
+@pytest.mark.gpu
+def test_changing_the_scan_depth_matches_a_new_simulator(rs):
+    """The distance between the samples of a scanline changes with ``t_far``."""
+
+    def last_image(depths):
+        materials = rs.Materials()
+        world = scene_config.build_world(load(MULTI_CUBE_JSON), materials, rs, "mesh")
+        simulator = rs.RaytracingUltrasoundSimulator(world, materials)
+        sim_params = scene_config.build_sim_params(rs)
+        sim_params.enable_cuda_timing = False
+        for t_far in depths:
+            sim_params.t_far = t_far
+            image = simulator.simulate(linear_probe(rs), sim_params).copy()
+        return image
+
+    np.testing.assert_array_equal(last_image([180.0, 90.0]), last_image([90.0]))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("t_far", [90.0, 180.0, 500.0])
+def test_depth_gain_follows_the_depth(rs, t_far):
+    """The gain is 0 dB at the probe, 28 dB at 400 mm, linear in between and constant beyond.
+
+    Without blur and scattering, the peak of an isolated echo differs from its raw value only by
+    the gain and the scale of the frame, so gains are compared with each other. One simulator
+    renders two scan depths, so a gain curve kept from the first one fails too.
+    """
+    depths = np.array([0.2, 0.5, 0.78, 0.9]) * t_far
+    lines = [48, 96, 160, 208]
+    materials = rs.Materials()
+    world = rs.World("water")
+    for line, depth in zip(lines, depths):
+        x = (line / 256 - 0.5) * 50.0
+        # The front face is at the depth, and the back face is beyond the scan depth.
+        box = scene_config.box_geometry([x, 0.0, depth + t_far / 2.0], [0.05, 10.0, t_far])
+        world.add(rs.Mesh(*box, materials.get_index("bone")))
+    simulator = rs.RaytracingUltrasoundSimulator(world, materials)
+    sim_params = scene_config.build_sim_params(rs)
+    sim_params.enable_cuda_timing = False
+    sim_params.use_scattering = False
+    sim_params.conv_psf = False
+    pose = rs.Pose(np.zeros(3, dtype=np.float32), np.zeros(3, dtype=np.float32))
+    probe = rs.LinearArrayProbe(pose, num_elements_x=256, width=50.0, frequency=7.5)
+    sim_params.t_far = 0.7 * t_far
+    simulator.simulate(probe, sim_params)
+    sim_params.t_far = t_far
+    result = simulator.simulate_with_metadata(probe, sim_params)
+
+    raw = np.abs(result["rf_data"][lines])
+    np.testing.assert_array_equal(np.count_nonzero(raw, axis=1), 1)
+    hits = raw.argmax(axis=1)
+    np.testing.assert_allclose(hits * t_far / (4096 - 1), depths, atol=t_far / 4096)
+    gain = result["scanlines"][lines, hits] - 20.0 * np.log10(raw.max(axis=1))
+    expected = np.minimum(depths, 400.0) * 28.0 / 400.0
+    print(f"gain {gain - gain[0]} dB, expected {expected - expected[0]} dB")
+    np.testing.assert_allclose(gain - gain[0], expected - expected[0], atol=0.05)
+
+
 def png_pixels(response):
     from PIL import Image
 

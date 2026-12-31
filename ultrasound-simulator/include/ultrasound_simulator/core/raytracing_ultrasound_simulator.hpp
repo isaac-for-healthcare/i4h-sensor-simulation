@@ -112,7 +112,6 @@ class RaytracingUltrasoundSimulator {
  private:
   World* const world_;
   const Materials* const materials_;
-  const float SAMPLING_FREQ = 40e6f;
 
   // Boundary values of the simulated region
   float min_x_ = 0.f;
@@ -138,17 +137,22 @@ class RaytracingUltrasoundSimulator {
 
   CudaMemory pipeline_params_;
 
-  float probe_frequency_ = 0.f;
+  // Each PSF is cached with the values it was built from, see update_psfs()
+  float psf_ax_resolution_ = 0.f;
+  float psf_ax_wave_length_ = 0.f;
+  float psf_ax_sample_spacing_ = 0.f;
   std::unique_ptr<CudaMemory> psf_ax_;
-  float probe_element_spacing_ = 0.f;
+  float psf_lat_resolution_ = 0.f;
+  float psf_lat_element_spacing_ = 0.f;
   std::unique_ptr<CudaMemory> psf_lat_;
-  float probe_elevational_height_ = 0.f;
+  float psf_elev_plane_spacing_ = 0.f;
   std::unique_ptr<CudaMemory> psf_elev_;
   CudaMemory psf_tmp_;
 
+  float tgc_sample_spacing_ = 0.f;
   std::unique_ptr<CudaMemory> tgc_curve_;
 
-  void update_psfs(const BaseProbe* probe, cudaStream_t stream);
+  void update_psfs(const BaseProbe* probe, const SimParams& sim_params);
 };
 
 }  // namespace ultrasound_simulator

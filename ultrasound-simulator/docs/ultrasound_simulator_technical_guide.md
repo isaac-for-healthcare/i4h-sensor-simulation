@@ -21,13 +21,13 @@ see further definitions in [Helpful Definitions](#6-helpful-definitions)
 The Point Spread Function (PSF) represents how the imaging system responds to a point reflector and defines the theoretical resolution of the ultrasound image. In our ray-based simulator:
 
 - **PSF Implementation**: We model the PSF as a Gaussian kernel modulated by a cosine function with parameters based on:
-  - Probe frequency (axial resolution)
-  - Aperture size (lateral resolution)
-  - Elevational height (slice thickness)
+  - Wavelength (axial resolution, half a wavelength), over the distance between samples, `t_far / (buffer_size - 1)`. A wavelength shorter than two samples cannot be represented
+  - Wavelength and F-number (lateral resolution, `wavelength * f_num`), over the element spacing
+  - Elevational plane distance, `elevational_height / num_el_samples`, with a fixed blur width (2 mm standard deviation)
 
 - **Resolution Modeling**: A single depth-invariant PSF approximates the key resolution limits of real ultrasound:
   - Axial resolution: Limited by pulse length, related to transducer frequency
-  - Lateral resolution: Determined by beam width, related to aperture size
+  - Lateral resolution: Determined by beam width, related to aperture size. The kernel spans the same number of scanlines at every depth, so for curvilinear and phased probes, whose scanlines spread out, it gets wider with depth
 
 ### 1.2 From Waves to Rays
 
@@ -140,16 +140,16 @@ In addition to the primary lateral scanning plane, our simulator models the elev
   - The position along the elevational axis is calculated as:
 
     ```cpp
-    const float d_y = (static_cast<float>(idx.y) / static_cast<float>(dim.y)) - 0.5f;
+    const float d_y = ((static_cast<float>(idx.y) + 0.5f) / static_cast<float>(dim.y)) - 0.5f;
     const float elevation = ray_gen_data->elevational_height * d_y;
-    origin.y = elevation;
+    origin.y += elevation;
     ```
 
-  - This distributes rays evenly across the elevational height of the transducer
+  - This distributes rays evenly across the elevational height of the transducer, `elevational_height / num_el_samples` apart
 
 - **Post-Processing of Elevational Data**:
   - When `num_el_samples > 1`, the resulting data from multiple elevational planes is:
-    1. Convolved with an elevational PSF: [`csrc/core/raytracing_ultrasound_simulator.cpp` – PSF convolution step in `RaytracingUltrasoundSimulator::simulate()`] following [1].
+    1. Convolved with an elevational PSF: [`csrc/core/raytracing_ultrasound_simulator.cpp` – PSF convolution step in `RaytracingUltrasoundSimulator::simulate()`] following [1]. The PSF is a Gaussian with a standard deviation of 2 mm, sampled at the distance between the planes; it does not depend on the frequency.
     2. Averaged across all elevational planes to produce a 2D image: [`csrc/core/raytracing_ultrasound_simulator.cpp` – plane-averaging step in `RaytracingUltrasoundSimulator::simulate()`]
   - This models the elevation extent of 2D ultrasound transducer
 
@@ -219,10 +219,10 @@ After ray-tracing has populated the scanlines with raw reflection data, the data
    - We model this by convolving raw data with a Gaussian-cosine kernel: the Gaussian component represents the latteral beam width, while the cosine modulation simulates the transmitted pulse waveform
    - This 3D convolution operates in axial, lateral, and elevational dimensions, modeling the limited resolution of real transducers
 
-2. **Time Gain Compensation**: Apmplifying over propagation distance
+2. **Time Gain Compensation**: Amplifying over propagation distance
    - Implementation: [`csrc/core/raytracing_ultrasound_simulator.cpp` – Time-Gain-Compensation in `RaytracingUltrasoundSimulator::simulate()`]
    - Deeper tissues naturally return weaker echoes due to attenuation
-   - The TGC applies a depth-dependent amplification using a piecewise linear curve
+   - The TGC applies a depth-dependent amplification using a piecewise linear curve: 0 dB at the probe, 28 dB at 40 cm, constant beyond
    - This allows for constant structure brightness as is with the TGC controls on clinical machines
 
 3. **Envelope Detection**: Extracting the Signal Amplitude

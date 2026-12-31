@@ -18,7 +18,9 @@
 #include "ultrasound_simulator/core/raytracing_ultrasound_simulator.hpp"
 
 #include <spdlog/fmt/fmt.h>
+#include <algorithm>
 #include <filesystem>
+#include <iterator>
 
 #include "ultrasound_simulator/core/probe.hpp"
 #include "ultrasound_simulator/core/radial_geometry.hpp"
@@ -39,20 +41,34 @@ typedef SbtRecord<RayGenData> RayGenSbtRecord;
 typedef SbtRecord<MissData> MissSbtRecord;
 typedef SbtRecord<HitGroupData> HitGroupSbtRecord;
 
+/// One-tap PSF for an axis without a fixed spatial sample pitch.
+static std::unique_ptr<CudaMemory> create_impulse_psf(cudaStream_t stream) {
+  const float impulse = 1.0f;
+  auto buffer = std::make_unique<CudaMemory>(sizeof(float), stream);
+  buffer->upload(&impulse, stream);
+  return buffer;
+}
+
+/// Distance between two samples of a scanline [mm], see get_intensity_offset()
+static float get_sample_spacing(const RaytracingUltrasoundSimulator::SimParams& sim_params) {
+  return sim_params.t_far / static_cast<float>(sim_params.buffer_size - 1);
+}
+
 /**
  * @brief Create Gaussian PSF kernel, optionally modulated by cosine.
  *
  * @param stream CUDA stream
  * @param width Standard deviation of Gaussian representation of point spread function [mm]
- * @param k Sampling frequency [1/mm] or [MHz]
- * @param freq Optional frequency for cosine modulation [MHz] or [1/mm]
+ * @param dx Distance between two samples of the convolved axis [mm]. A one-tap kernel is returned
+ *           if there is no such distance (not positive or not finite).
+ * @param freq Optional spatial frequency for cosine modulation [1/mm]
  *
  * @returns 1D PSF kernel array
  */
-static std::unique_ptr<CudaMemory> create_gaussian_psf(cudaStream_t stream, float width, float k,
+static std::unique_ptr<CudaMemory> create_gaussian_psf(cudaStream_t stream, float width, float dx,
                                                        float freq = 0.f) {
-  const float c = 1.54f;  // [mm/us]
-  const float dx = c / k;
+  if (!std::isfinite(dx) || (dx <= 0.f)) { return create_impulse_psf(stream); }
+
   const uint32_t size =
       uint32_t(std::ceil(width / dx)) * 10 + 1;  // convolution filter size is 10x sigma
   std::vector<float> gaussian(size);
@@ -73,24 +89,15 @@ static std::unique_ptr<CudaMemory> create_gaussian_psf(cudaStream_t stream, floa
   }
 
   if (freq != 0.f) {
-    const float f = freq / c;  // spatial frequency of pulse 1/mm 1/wl
     for (int index = 0; index < size; ++index) {
       const float x = float(index - float(size / 2)) * dx;
       // Modulate Gaussian with cosine at given frequency
-      gaussian[index] *= -std::cos(2.f * M_PI * f * x);
+      gaussian[index] *= -std::cos(2.f * M_PI * freq * x);
     }
   }
 
   auto buffer = std::make_unique<CudaMemory>(size * sizeof(float), stream);
   buffer->upload(gaussian.data(), stream);
-  return buffer;
-}
-
-/** One-tap PSF for an axis without a fixed spatial sample pitch. */
-static std::unique_ptr<CudaMemory> create_impulse_psf(cudaStream_t stream) {
-  const float impulse = 1.0f;
-  auto buffer = std::make_unique<CudaMemory>(sizeof(float), stream);
-  buffer->upload(&impulse, stream);
   return buffer;
 }
 
@@ -100,41 +107,37 @@ struct ControlPoint {
 };
 
 /**
- * Create a piece-wise linear TGC curve from control points.
+ * Create a piece-wise linear TGC curve from control points. The gain is constant before the first
+ * and after the last control point.
  *
  * @param depth_samples Number of samples along depth
  * @param control_points Vector of (depth_cm, gain_db) pairs
- * @param c Speed of sound in tissue (m/s) (optional)
- * @param fs Sampling frequency (Hz) (optional)
+ * @param sample_spacing Distance between two depth samples [mm]
  * @return TGC curve interpolated from control points
  */
 static std::unique_ptr<CudaMemory> create_piece_wise_tgc(
     cudaStream_t stream, uint32_t depth_samples, const std::vector<ControlPoint>& control_points,
-    float c = 1540.f, float fs = 50e6f) {
+    float sample_spacing) {
   std::vector<float> tgc_curve(depth_samples);
 
   float first_value;
   for (uint32_t i = 0; i < depth_samples; ++i) {
-    // Time
-    const float t = i / fs;
     // Depth in cm
-    const float depth = (c * t / 2.f) * 100.f;
+    const float depth = i * sample_spacing * 0.1f;
 
-    // Interpolate between control points
-    auto it = control_points.begin();
-    while ((it != control_points.end()) && (depth < it->depth)) { ++it; }
+    // Interpolate between the control points before and after this depth
+    const auto after = std::find_if(control_points.begin(),
+                                    control_points.end(),
+                                    [depth](const ControlPoint& p) { return depth <= p.depth; });
     float value;
-    if (it == control_points.end()) {
+    if (after == control_points.end()) {
       value = control_points.back().amp;
-    } else if (depth <= it->depth) {
-      value = it->amp;
+    } else if (after == control_points.begin()) {
+      value = after->amp;
     } else {
-      float depth_min = it->depth;
-      float amp_min = it->amp;
-      ++it;
-      float depth_max = it->depth;
-      float amp_max = it->amp;
-      value = amp_min + (amp_max - amp_min) * ((depth - depth_min) / (depth_max - depth_min));
+      const auto before = std::prev(after);
+      value = before->amp + (after->amp - before->amp) *
+                                ((depth - before->depth) / (after->depth - before->depth));
     }
 
     // Convert from dB to linear scale
@@ -216,40 +219,50 @@ RaytracingUltrasoundSimulator::RaytracingUltrasoundSimulator(World* world,
   cuda_algorithms_ = std::make_shared<CUDAAlgorithms>();
 }
 
-void RaytracingUltrasoundSimulator::update_psfs(const BaseProbe* probe, cudaStream_t stream) {
-  if (probe_frequency_ != probe->get_frequency()) {
-    probe_frequency_ = probe->get_frequency();
+void RaytracingUltrasoundSimulator::update_psfs(const BaseProbe* probe,
+                                                const SimParams& sim_params) {
+  const cudaStream_t stream = sim_params.stream;
+
+  // The probe can be another one, or the same one changed by a setter, on every call. Drop a PSF
+  // when any value that determines its coefficients changes.
+  const float axial_resolution = probe->get_axial_resolution();
+  const float wave_length = probe->get_wave_length();
+  const float sample_spacing = get_sample_spacing(sim_params);
+  if ((psf_ax_resolution_ != axial_resolution) || (psf_ax_wave_length_ != wave_length) ||
+      (psf_ax_sample_spacing_ != sample_spacing)) {
+    psf_ax_resolution_ = axial_resolution;
+    psf_ax_wave_length_ = wave_length;
+    psf_ax_sample_spacing_ = sample_spacing;
     psf_ax_.reset();
+  }
+
+  const float lateral_resolution = probe->get_lateral_resolution();
+  const float element_spacing = probe->get_element_spacing();
+  if ((psf_lat_resolution_ != lateral_resolution) ||
+      (psf_lat_element_spacing_ != element_spacing)) {
+    psf_lat_resolution_ = lateral_resolution;
+    psf_lat_element_spacing_ = element_spacing;
     psf_lat_.reset();
   }
 
-  if (probe_element_spacing_ != probe->get_element_spacing()) {
-    probe_element_spacing_ = probe->get_element_spacing();
-    psf_lat_.reset();
-  }
-
-  if (probe_elevational_height_ != probe->get_elevational_height()) {
-    probe_elevational_height_ = probe->get_elevational_height();
+  // Distance between two elevational planes, see __raygen__rg(). Also checked for a probe with one
+  // elevational sample, which does not use this PSF: the next probe with several samples must not
+  // find one built for an older distance.
+  const float plane_spacing =
+      probe->get_elevational_height() / static_cast<float>(probe->get_num_el_samples());
+  if (psf_elev_plane_spacing_ != plane_spacing) {
+    psf_elev_plane_spacing_ = plane_spacing;
     psf_elev_.reset();
   }
 
   if (!psf_ax_) {
-    const float k = SAMPLING_FREQ * 1e-6;  // [1/us]
-    psf_ax_ = create_gaussian_psf(stream, probe->get_axial_resolution(), k, probe->get_frequency());
+    psf_ax_ = create_gaussian_psf(stream, axial_resolution, sample_spacing, 1.f / wave_length);
   }
 
-  if (!psf_lat_) {
-    const float element_spacing = probe->get_element_spacing();
-    if (std::isfinite(element_spacing) && (element_spacing > 0.0f)) {
-      psf_lat_ =
-          create_gaussian_psf(stream, probe->get_lateral_resolution(), 1.f / element_spacing);
-    } else {
-      psf_lat_ = create_impulse_psf(stream);
-    }
-  }
+  if (!psf_lat_) { psf_lat_ = create_gaussian_psf(stream, lateral_resolution, element_spacing); }
 
   if ((probe->get_num_el_samples() > 1) && !psf_elev_) {
-    psf_elev_ = create_gaussian_psf(stream, 2.f, probe->get_elevational_spatial_frequency());
+    psf_elev_ = create_gaussian_psf(stream, 2.f, plane_spacing);
   }
 }
 
@@ -359,7 +372,7 @@ RaytracingUltrasoundSimulator::SimResult RaytracingUltrasoundSimulator::simulate
     {
       CudaTiming cuda_timing(sim_params.enable_cuda_timing, "PSF Convolution", sim_params.stream);
 
-      update_psfs(probe, sim_params.stream);
+      update_psfs(probe, sim_params);
 
       psf_tmp_.resize(d_scanlines->get_size(), sim_params.stream);
       cuda_algorithms_->convolve_rows(
@@ -395,11 +408,14 @@ RaytracingUltrasoundSimulator::SimResult RaytracingUltrasoundSimulator::simulate
     CudaTiming cuda_timing(
         sim_params.enable_cuda_timing, "Time-Gain-Compensation", sim_params.stream);
 
-    if (!tgc_curve_ || (tgc_curve_->get_size() / sizeof(float) != sim_params.buffer_size)) {
+    const float sample_spacing = get_sample_spacing(sim_params);
+    if (!tgc_curve_ || (tgc_curve_->get_size() / sizeof(float) != sim_params.buffer_size) ||
+        (tgc_sample_spacing_ != sample_spacing)) {
       std::vector<ControlPoint> control_points{{0.f, 0.f}, {40.f, 28.f}};  // (depth [cm], amp [dB])
 
       tgc_curve_ = create_piece_wise_tgc(
-          sim_params.stream, sim_params.buffer_size, control_points, 1540.f, SAMPLING_FREQ);
+          sim_params.stream, sim_params.buffer_size, control_points, sample_spacing);
+      tgc_sample_spacing_ = sample_spacing;
     }
     cuda_algorithms_->mul_row(d_scanlines.get(), plane_size, tgc_curve_.get(), sim_params.stream);
   }

@@ -13,6 +13,25 @@
   arguments after the port to the example, e.g.
   `./build_and_run.sh examples/server.py 8000 --phantom examples/configs/phantoms/multi_cube.json`.
   See "Use your own phantom" in the ultrasound README
+- Fixed the ultrasound simulator blurring a frame with a filter built for the previous probe.
+  Switching between the shipped linear and phased probes, or changing the F-number or speed of
+  sound, now gives the same image as a new simulator
+- Fixed the ultrasound elevational blur using a distance between the planes that came from the
+  probe frequency. It now uses the real one, `elevational_height / num_el_samples`, with the same
+  2 mm blur width. Images of probes with more than one elevational sample change, for the shipped
+  probes hardly visibly, also without a probe switch. Probes with one elevational sample are not
+  affected
+- Fixed the ultrasound lateral blur being 0.65 times as wide, at the probe face, as the lateral
+  resolution of the probe (wavelength x F-number). Images of the linear, curvilinear and phased probes change
+  visibly; regenerate stored reference images. Radial probes have no lateral blur and do not change
+- Fixed the length of the ultrasound pulse depending on the scan depth: the axial blur assumed a
+  sample every 0.0385 mm, not every `t_far / (buffer_size - 1)` mm, so at the default 180 mm the
+  pulse was 1.14 times too long. Its wavelength now also follows the speed of sound of the probe.
+  Images can change visibly when the blur is on; regenerate stored reference images
+- Fixed the ultrasound depth gain reaching only 0.44 of its value at the default scan depth. It is
+  now 0.7 dB per cm up to 28 dB at 40 cm at every scan depth and constant beyond, so 12.6 dB in
+  place of 5.5 dB at 180 mm. This changes the brightness along the depth for every probe, radial
+  included and with the blur off
 - Added `SlangDiffDRRRenderer.render_batch`, which renders one DRR per pose in a single
   dispatch. `as_torch=True` on the CUDA device returns a `torch.Tensor` read on the GPU,
   with no host copy. Added `SlangDiffDRRConfig.hardware_sampling` (off by default) for
