@@ -852,6 +852,55 @@ def test_planes_without_elevational_height_give_the_single_plane_image(rs):
     np.testing.assert_allclose(planes, one, atol=0.01)
 
 
+def simulate_thin_plate(rs, probe_class, t_far=180.0, **kwargs):
+    """Return the raw and the processed scanlines (dB) of a thin plate hit only by the centre line."""
+    materials = rs.Materials()
+    world = rs.World("water")
+    box = scene_config.box_geometry([0.0, 0.0, 50.0], [0.05, 10.0, 10.0])
+    world.add(rs.Mesh(*box, materials.get_index("bone")))
+    simulator = rs.RaytracingUltrasoundSimulator(world, materials)
+    sim_params = scene_config.build_sim_params(rs)
+    sim_params.enable_cuda_timing = False
+    sim_params.use_scattering = False
+    sim_params.t_far = t_far
+    pose = rs.Pose(np.zeros(3, dtype=np.float32), np.zeros(3, dtype=np.float32))
+    probe = getattr(rs, probe_class)(pose, **{**kwargs, "num_el_samples": 1})
+    result = simulator.simulate_with_metadata(probe, sim_params)
+    raw = np.abs(result["rf_data"])
+    np.testing.assert_array_equal(np.flatnonzero(raw.max(axis=1)), [kwargs["num_elements_x"] // 2])
+    return raw, result["scanlines"]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("name", "f_num", "overrides"),
+    [
+        pytest.param("curvilinear", 0.7, {}, id="curvilinear"),
+        pytest.param("linear", 1.0, {}, id="linear"),
+        pytest.param("phased", 1.0, {}, id="phased"),
+        pytest.param("linear", 4.0, {}, id="f_num"),
+        pytest.param("linear", 1.0, {"width": 25.0}, id="width"),
+        pytest.param("linear", 1.0, {"speed_of_sound": 1.40}, id="speed_of_sound"),
+    ],
+)
+def test_lateral_blur_has_the_width_of_the_lateral_resolution(rs, name, f_num, overrides):
+    """One line hits the plate; its neighbours show the blur, in steps of the element spacing."""
+    entry = load(PROBES_JSON)[name]
+    kwargs = {**entry["kwargs"], "f_num": f_num, **overrides}
+    lines = kwargs["num_elements_x"]
+    face = kwargs.get("width") or kwargs["radius"] * np.deg2rad(kwargs["sector_angle"])
+    resolution = kwargs.get("speed_of_sound", 1.54) / kwargs["frequency"] * f_num
+
+    raw, scanlines = simulate_thin_plate(rs, entry["class"], **kwargs)
+    centre = lines // 2
+    profile = scanlines[:, raw[centre].argmax()]
+    # Gaussian: ln(peak / value) = distance^2 / (2 sigma^2), here one line to each side.
+    drop = np.log(10.0) / 20.0 * (profile[centre] - profile[[centre - 1, centre + 1]])
+    sigma = face / (lines - 1) / np.sqrt(2.0 * drop)
+    print(f"lateral blur {sigma} mm, lateral resolution {resolution:.4f} mm")
+    np.testing.assert_allclose(sigma, resolution, rtol=0.01)
+
+
 def png_pixels(response):
     from PIL import Image
 

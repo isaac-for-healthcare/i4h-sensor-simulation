@@ -22,12 +22,12 @@ The Point Spread Function (PSF) represents how the imaging system responds to a 
 
 - **PSF Implementation**: We model the PSF as a Gaussian kernel modulated by a cosine function with parameters based on:
   - Probe frequency (axial resolution)
-  - Aperture size (lateral resolution)
+  - Wavelength and F-number (lateral resolution, `wavelength * f_num`), over the element spacing
   - Elevational plane distance, `elevational_height / num_el_samples`, with a fixed blur width (2 mm standard deviation)
 
 - **Resolution Modeling**: A single depth-invariant PSF approximates the key resolution limits of real ultrasound:
   - Axial resolution: Limited by pulse length, related to transducer frequency
-  - Lateral resolution: Determined by beam width, related to aperture size
+  - Lateral resolution: Determined by beam width, related to aperture size. The blur spans the same number of scanlines at every depth, so for curvilinear and phased probes, whose scanlines spread out, it gets wider with depth
 
 ### 1.2 From Waves to Rays
 

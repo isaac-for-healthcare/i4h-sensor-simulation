@@ -39,6 +39,14 @@ typedef SbtRecord<RayGenData> RayGenSbtRecord;
 typedef SbtRecord<MissData> MissSbtRecord;
 typedef SbtRecord<HitGroupData> HitGroupSbtRecord;
 
+/// One-tap PSF for an axis without a fixed spatial sample pitch.
+static std::unique_ptr<CudaMemory> create_impulse_psf(cudaStream_t stream) {
+  const float impulse = 1.0f;
+  auto buffer = std::make_unique<CudaMemory>(sizeof(float), stream);
+  buffer->upload(&impulse, stream);
+  return buffer;
+}
+
 /// Speed of sound assumed by the PSF kernels [mm/us]
 static constexpr float PSF_SPEED_OF_SOUND = 1.54f;
 
@@ -47,13 +55,16 @@ static constexpr float PSF_SPEED_OF_SOUND = 1.54f;
  *
  * @param stream CUDA stream
  * @param width Standard deviation of Gaussian representation of point spread function [mm]
- * @param dx Distance between two samples of the convolved axis [mm]
+ * @param dx Distance between two samples of the convolved axis [mm]. A one-tap kernel is returned
+ *           if there is no such distance (zero or not finite).
  * @param freq Optional frequency for cosine modulation [MHz]
  *
  * @returns 1D PSF kernel array
  */
 static std::unique_ptr<CudaMemory> create_gaussian_psf(cudaStream_t stream, float width, float dx,
                                                        float freq = 0.f) {
+  if (!std::isfinite(dx) || (dx <= 0.f)) { return create_impulse_psf(stream); }
+
   const uint32_t size =
       uint32_t(std::ceil(width / dx)) * 10 + 1;  // convolution filter size is 10x sigma
   std::vector<float> gaussian(size);
@@ -84,14 +95,6 @@ static std::unique_ptr<CudaMemory> create_gaussian_psf(cudaStream_t stream, floa
 
   auto buffer = std::make_unique<CudaMemory>(size * sizeof(float), stream);
   buffer->upload(gaussian.data(), stream);
-  return buffer;
-}
-
-/** One-tap PSF for an axis without a fixed spatial sample pitch. */
-static std::unique_ptr<CudaMemory> create_impulse_psf(cudaStream_t stream) {
-  const float impulse = 1.0f;
-  auto buffer = std::make_unique<CudaMemory>(sizeof(float), stream);
-  buffer->upload(&impulse, stream);
   return buffer;
 }
 
@@ -252,22 +255,10 @@ void RaytracingUltrasoundSimulator::update_psfs(const BaseProbe* probe, cudaStre
     psf_ax_ = create_gaussian_psf(stream, axial_resolution, PSF_SPEED_OF_SOUND / k, frequency);
   }
 
-  if (!psf_lat_) {
-    if (std::isfinite(element_spacing) && (element_spacing > 0.0f)) {
-      const float k = 1.f / element_spacing;  // [1/mm]
-      psf_lat_ = create_gaussian_psf(stream, lateral_resolution, PSF_SPEED_OF_SOUND / k);
-    } else {
-      psf_lat_ = create_impulse_psf(stream);
-    }
-  }
+  if (!psf_lat_) { psf_lat_ = create_gaussian_psf(stream, lateral_resolution, element_spacing); }
 
   if ((probe->get_num_el_samples() > 1) && !psf_elev_) {
-    if (std::isfinite(plane_spacing) && (plane_spacing > 0.0f)) {
-      psf_elev_ = create_gaussian_psf(stream, 2.f, plane_spacing);
-    } else {
-      // All planes are at the same place
-      psf_elev_ = create_impulse_psf(stream);
-    }
+    psf_elev_ = create_gaussian_psf(stream, 2.f, plane_spacing);
   }
 }
 
