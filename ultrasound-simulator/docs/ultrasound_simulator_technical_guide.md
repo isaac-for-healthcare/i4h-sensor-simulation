@@ -219,7 +219,7 @@ After ray-tracing has populated the scanlines with raw reflection data, the data
    - We model this by convolving raw data with a Gaussian-cosine kernel: the Gaussian component represents the latteral beam width, while the cosine modulation simulates the transmitted pulse waveform
    - This 3D convolution operates in axial, lateral, and elevational dimensions, modeling the limited resolution of real transducers
 
-2. **Time Gain Compensation**: Apmplifying over propagation distance
+2. **Time Gain Compensation**: Amplifying over propagation distance
    - Implementation: [`csrc/core/raytracing_ultrasound_simulator.cpp` – Time-Gain-Compensation in `RaytracingUltrasoundSimulator::simulate()`]
    - Deeper tissues naturally return weaker echoes due to attenuation
    - The TGC applies a depth-dependent amplification using a piecewise linear curve: 0 dB at the probe, 28 dB at 40 cm, constant beyond

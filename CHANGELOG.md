@@ -27,11 +27,11 @@
 - Fixed the length of the ultrasound pulse depending on the scan depth: the axial blur assumed a
   sample every 0.0385 mm, not every `t_far / (buffer_size - 1)` mm, so at the default 180 mm the
   pulse was 1.14 times too long. Its wavelength now also follows the speed of sound of the probe.
-  Images of every probe change visibly when the blur is on; regenerate stored reference images
+  Images can change visibly when the blur is on; regenerate stored reference images
 - Fixed the ultrasound depth gain reaching only 0.44 of its value at the default scan depth. It is
-  now 0.7 dB per cm up to 28 dB at 40 cm at every scan depth and constant beyond. Images of every
-  probe, radial included and with the blur off, get brighter with depth (up to 7 dB at 180 mm), or
-  darker for scan depths below 79 mm
+  now 0.7 dB per cm up to 28 dB at 40 cm at every scan depth and constant beyond, so 12.6 dB in
+  place of 5.5 dB at 180 mm. This changes the brightness along the depth for every probe, radial
+  included and with the blur off
 - Added `SlangDiffDRRRenderer.render_batch`, which renders one DRR per pose in a single
   dispatch. `as_torch=True` on the CUDA device returns a `torch.Tensor` read on the GPU,
   with no host copy. Added `SlangDiffDRRConfig.hardware_sampling` (off by default) for

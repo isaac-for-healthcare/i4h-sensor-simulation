@@ -961,8 +961,9 @@ def test_changing_the_scan_depth_matches_a_new_simulator(rs):
 def test_depth_gain_follows_the_depth(rs, t_far):
     """The gain is 0 dB at the probe, 28 dB at 400 mm, linear in between and constant beyond.
 
-    Without blur the only processing of an echo is its gain. One simulator renders two scan
-    depths, so a gain curve kept from the first one fails too.
+    Without blur and scattering, the peak of an isolated echo differs from its raw value only by
+    the gain and the scale of the frame, so gains are compared with each other. One simulator
+    renders two scan depths, so a gain curve kept from the first one fails too.
     """
     depths = np.array([0.2, 0.5, 0.78, 0.9]) * t_far
     lines = [48, 96, 160, 208]
