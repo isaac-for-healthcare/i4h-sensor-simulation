@@ -723,6 +723,7 @@ def test_switching_between_shipped_probes_matches_a_new_simulator(rs, before, af
         pytest.param([{}, {"speed_of_sound": 1.40}], id="speed_of_sound"),
         pytest.param([{}, {"frequency": 3.5}], id="frequency"),
         pytest.param([{}, {"elevational_height": 7.0}], id="elevational_height"),
+        pytest.param([{}, {"num_el_samples": 5}], id="num_el_samples"),
         # Only the element spacing changes.
         pytest.param([{}, {"width": 25.0}], id="width"),
         # Same wavelength, so only the cosine modulation of the axial filter changes.
@@ -737,6 +738,14 @@ def test_switching_between_shipped_probes_matches_a_new_simulator(rs, before, af
         pytest.param(
             [{}, {"num_el_samples": 1, "frequency": 3.5}, {"frequency": 3.5}],
             id="frequency_while_one_elevational_sample",
+        ),
+        pytest.param(
+            [
+                {},
+                {"num_el_samples": 1, "elevational_height": 7.0},
+                {"elevational_height": 7.0},
+            ],
+            id="elevational_height_while_one_elevational_sample",
         ),
     ],
 )
@@ -766,6 +775,81 @@ def test_switching_to_a_radial_probe_and_back_matches_new_simulators(rs):
     radial = rs.RadialProbe(linear.get_pose(), frequency=7.5)
     assert_last_image_matches_a_new_simulator(rs, [linear, radial], radial)
     assert_last_image_matches_a_new_simulator(rs, [linear, radial, linear], linear)
+
+
+def elevational_plane_weights(height, num_planes, sigma=2.0):
+    """Return the weight of each plane in the image, from the geometry alone.
+
+    The planes are ``height / num_planes`` mm apart. They are blurred with a normalized Gaussian
+    (``sigma`` in mm, cut at 5 sigma or a little more) and then averaged.
+    """
+    spacing = height / num_planes
+    radius = 5 * int(np.ceil(sigma / spacing))
+    gaussian = np.exp(-0.5 * (np.arange(-radius, radius + 1) * spacing / sigma) ** 2)
+    gaussian /= gaussian.sum()
+    offsets = np.subtract.outer(np.arange(num_planes), np.arange(num_planes))
+    inside = np.abs(offsets) <= radius
+    blur = np.where(inside, gaussian[np.clip(offsets, -radius, radius) + radius], 0.0)
+    return blur.mean(axis=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({}, id="shipped"),
+        pytest.param({"elevational_height": 10.0}, id="height"),
+        pytest.param({"num_el_samples": 20}, id="num_el_samples"),
+        # The planes stay where they are, so their weights must not change.
+        pytest.param({"frequency": 3.5}, id="frequency"),
+        pytest.param({"speed_of_sound": 1.40}, id="speed_of_sound"),
+    ],
+)
+def test_elevational_blur_uses_the_distance_between_the_planes(rs, overrides):
+    """Two equal plates, one seen only by a centre plane and one only by the outermost plane."""
+    kwargs = {**load(PROBES_JSON)["linear"]["kwargs"], **overrides}
+    height, num_planes = kwargs["elevational_height"], kwargs["num_el_samples"]
+    lines, width = kwargs["num_elements_x"], kwargs["width"]
+    planes = (num_planes // 2, num_planes - 1)
+    plate_lines = (lines // 2 - 50, lines // 2 + 50)
+
+    materials = rs.Materials()
+    world = rs.World("water")
+    for line, plane in zip(plate_lines, planes):
+        x = (line / lines - 0.5) * width
+        y = ((plane + 0.5) / num_planes - 0.5) * height
+        size = [0.05, 0.4 * height / num_planes, 1.0]
+        box = scene_config.box_geometry([x, y, 50.0], size)
+        world.add(rs.Mesh(*box, materials.get_index("bone")))
+    simulator = rs.RaytracingUltrasoundSimulator(world, materials)
+    sim_params = scene_config.build_sim_params(rs)
+    sim_params.enable_cuda_timing = False
+    sim_params.use_scattering = False
+    pose = rs.Pose(np.zeros(3, dtype=np.float32), np.zeros(3, dtype=np.float32))
+    result = simulator.simulate_with_metadata(rs.LinearArrayProbe(pose, **kwargs), sim_params)
+
+    raw = np.abs(result["rf_data"])
+    np.testing.assert_array_equal(np.flatnonzero(raw.max(axis=1)), plate_lines)
+    np.testing.assert_array_equal(raw[plate_lines[0]], raw[plate_lines[1]])
+
+    # The scanlines are in dB, and both plates are at the same depth.
+    centre, edge = (result["scanlines"][line].max() for line in plate_lines)
+    weights = elevational_plane_weights(height, num_planes)
+    expected = 20.0 * np.log10(weights[planes[0]] / weights[planes[1]])
+    print(f"centre plane against outermost plane: {centre - edge:.3f} dB, expected {expected:.3f} dB")
+    assert centre - edge == pytest.approx(expected, abs=0.02)
+
+
+@pytest.mark.gpu
+def test_planes_without_elevational_height_give_the_single_plane_image(rs):
+    """With a height of 0 every plane is the same, so the image is the one of a single plane."""
+    pose = shipped_probe(rs, "linear").get_pose()
+    kwargs = {**load(PROBES_JSON)["linear"]["kwargs"], "elevational_height": 0.0}
+    single = rs.LinearArrayProbe(pose, **{**kwargs, "num_el_samples": 1})
+    images = render_multi_cube(rs, [rs.LinearArrayProbe(pose, **kwargs), single])
+    # Compare the displayed range: below it, black pixels hold only rounding noise.
+    planes, one = (np.clip(image, -60.0, 0.0) for image in images)
+    np.testing.assert_allclose(planes, one, atol=0.01)
 
 
 def png_pixels(response):

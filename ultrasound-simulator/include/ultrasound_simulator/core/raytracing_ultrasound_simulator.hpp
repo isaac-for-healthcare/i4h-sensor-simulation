@@ -145,7 +145,7 @@ class RaytracingUltrasoundSimulator {
   float psf_lat_resolution_ = 0.f;
   float psf_lat_element_spacing_ = 0.f;
   std::unique_ptr<CudaMemory> psf_lat_;
-  float psf_elev_spatial_frequency_ = 0.f;
+  float psf_elev_plane_spacing_ = 0.f;
   std::unique_ptr<CudaMemory> psf_elev_;
   CudaMemory psf_tmp_;
 

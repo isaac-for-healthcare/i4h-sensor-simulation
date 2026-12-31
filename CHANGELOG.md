@@ -16,6 +16,11 @@
 - Fixed the ultrasound simulator blurring a frame with a filter built for the previous probe.
   Switching between the shipped linear and phased probes, or changing the F-number or speed of
   sound, now gives the same image as a new simulator
+- Fixed the ultrasound elevational blur using a distance between the planes that came from the
+  probe frequency. It now uses the real one, `elevational_height / num_el_samples`, with the same
+  2 mm blur width. Images of every probe with more than one elevational sample change slightly,
+  also without a probe switch; regenerate stored reference images. Probes with one elevational
+  sample are not affected
 - Added `SlangDiffDRRRenderer.render_batch`, which renders one DRR per pose in a single
   dispatch. `as_torch=True` on the CUDA device returns a `torch.Tensor` read on the GPU,
   with no host copy. Added `SlangDiffDRRConfig.hardware_sampling` (off by default) for

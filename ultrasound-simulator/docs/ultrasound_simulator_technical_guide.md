@@ -23,7 +23,7 @@ The Point Spread Function (PSF) represents how the imaging system responds to a 
 - **PSF Implementation**: We model the PSF as a Gaussian kernel modulated by a cosine function with parameters based on:
   - Probe frequency (axial resolution)
   - Aperture size (lateral resolution)
-  - Elevational height (slice thickness)
+  - Elevational plane distance, `elevational_height / num_el_samples`, with a fixed blur width (2 mm standard deviation)
 
 - **Resolution Modeling**: A single depth-invariant PSF approximates the key resolution limits of real ultrasound:
   - Axial resolution: Limited by pulse length, related to transducer frequency
@@ -140,16 +140,16 @@ In addition to the primary lateral scanning plane, our simulator models the elev
   - The position along the elevational axis is calculated as:
 
     ```cpp
-    const float d_y = (static_cast<float>(idx.y) / static_cast<float>(dim.y)) - 0.5f;
+    const float d_y = ((static_cast<float>(idx.y) + 0.5f) / static_cast<float>(dim.y)) - 0.5f;
     const float elevation = ray_gen_data->elevational_height * d_y;
-    origin.y = elevation;
+    origin.y += elevation;
     ```
 
-  - This distributes rays evenly across the elevational height of the transducer
+  - This distributes rays evenly across the elevational height of the transducer, `elevational_height / num_el_samples` apart
 
 - **Post-Processing of Elevational Data**:
   - When `num_el_samples > 1`, the resulting data from multiple elevational planes is:
-    1. Convolved with an elevational PSF: [`csrc/core/raytracing_ultrasound_simulator.cpp` – PSF convolution step in `RaytracingUltrasoundSimulator::simulate()`] following [1].
+    1. Convolved with an elevational PSF: [`csrc/core/raytracing_ultrasound_simulator.cpp` – PSF convolution step in `RaytracingUltrasoundSimulator::simulate()`] following [1]. The PSF is a Gaussian with a standard deviation of 2 mm, sampled at the distance between the planes; it does not depend on the frequency.
     2. Averaged across all elevational planes to produce a 2D image: [`csrc/core/raytracing_ultrasound_simulator.cpp` – plane-averaging step in `RaytracingUltrasoundSimulator::simulate()`]
   - This models the elevation extent of 2D ultrasound transducer
 

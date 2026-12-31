@@ -39,20 +39,21 @@ typedef SbtRecord<RayGenData> RayGenSbtRecord;
 typedef SbtRecord<MissData> MissSbtRecord;
 typedef SbtRecord<HitGroupData> HitGroupSbtRecord;
 
+/// Speed of sound assumed by the PSF kernels [mm/us]
+static constexpr float PSF_SPEED_OF_SOUND = 1.54f;
+
 /**
  * @brief Create Gaussian PSF kernel, optionally modulated by cosine.
  *
  * @param stream CUDA stream
  * @param width Standard deviation of Gaussian representation of point spread function [mm]
- * @param k Sampling frequency [1/mm] or [MHz]
- * @param freq Optional frequency for cosine modulation [MHz] or [1/mm]
+ * @param dx Distance between two samples of the convolved axis [mm]
+ * @param freq Optional frequency for cosine modulation [MHz]
  *
  * @returns 1D PSF kernel array
  */
-static std::unique_ptr<CudaMemory> create_gaussian_psf(cudaStream_t stream, float width, float k,
+static std::unique_ptr<CudaMemory> create_gaussian_psf(cudaStream_t stream, float width, float dx,
                                                        float freq = 0.f) {
-  const float c = 1.54f;  // [mm/us]
-  const float dx = c / k;
   const uint32_t size =
       uint32_t(std::ceil(width / dx)) * 10 + 1;  // convolution filter size is 10x sigma
   std::vector<float> gaussian(size);
@@ -73,7 +74,7 @@ static std::unique_ptr<CudaMemory> create_gaussian_psf(cudaStream_t stream, floa
   }
 
   if (freq != 0.f) {
-    const float f = freq / c;  // spatial frequency of pulse 1/mm 1/wl
+    const float f = freq / PSF_SPEED_OF_SOUND;  // spatial frequency of pulse 1/mm 1/wl
     for (int index = 0; index < size; ++index) {
       const float x = float(index - float(size / 2)) * dx;
       // Modulate Gaussian with cosine at given frequency
@@ -236,29 +237,37 @@ void RaytracingUltrasoundSimulator::update_psfs(const BaseProbe* probe, cudaStre
     psf_lat_.reset();
   }
 
-  // Also checked for a probe with one elevational sample, which does not use this PSF: the next
-  // probe with several samples must not find one built from an older spatial frequency.
-  const float elevational_spatial_frequency = probe->get_elevational_spatial_frequency();
-  if (psf_elev_spatial_frequency_ != elevational_spatial_frequency) {
-    psf_elev_spatial_frequency_ = elevational_spatial_frequency;
+  // Distance between two elevational planes, see __raygen__rg(). Also checked for a probe with one
+  // elevational sample, which does not use this PSF: the next probe with several samples must not
+  // find one built for an older distance.
+  const float plane_spacing =
+      probe->get_elevational_height() / static_cast<float>(probe->get_num_el_samples());
+  if (psf_elev_plane_spacing_ != plane_spacing) {
+    psf_elev_plane_spacing_ = plane_spacing;
     psf_elev_.reset();
   }
 
   if (!psf_ax_) {
     const float k = SAMPLING_FREQ * 1e-6;  // [1/us]
-    psf_ax_ = create_gaussian_psf(stream, axial_resolution, k, frequency);
+    psf_ax_ = create_gaussian_psf(stream, axial_resolution, PSF_SPEED_OF_SOUND / k, frequency);
   }
 
   if (!psf_lat_) {
     if (std::isfinite(element_spacing) && (element_spacing > 0.0f)) {
-      psf_lat_ = create_gaussian_psf(stream, lateral_resolution, 1.f / element_spacing);
+      const float k = 1.f / element_spacing;  // [1/mm]
+      psf_lat_ = create_gaussian_psf(stream, lateral_resolution, PSF_SPEED_OF_SOUND / k);
     } else {
       psf_lat_ = create_impulse_psf(stream);
     }
   }
 
   if ((probe->get_num_el_samples() > 1) && !psf_elev_) {
-    psf_elev_ = create_gaussian_psf(stream, 2.f, elevational_spatial_frequency);
+    if (std::isfinite(plane_spacing) && (plane_spacing > 0.0f)) {
+      psf_elev_ = create_gaussian_psf(stream, 2.f, plane_spacing);
+    } else {
+      // All planes are at the same place
+      psf_elev_ = create_impulse_psf(stream);
+    }
   }
 }
 
