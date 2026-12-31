@@ -724,7 +724,7 @@ def test_switching_between_shipped_probes_matches_a_new_simulator(rs, before, af
         pytest.param([{}, {"frequency": 3.5}], id="frequency"),
         pytest.param([{}, {"elevational_height": 7.0}], id="elevational_height"),
         pytest.param([{}, {"num_el_samples": 5}], id="num_el_samples"),
-        # Only the element spacing changes.
+        # Of the filter inputs, only the element spacing changes.
         pytest.param([{}, {"width": 25.0}], id="width"),
         # Same wavelength, so only the cosine modulation of the axial filter changes.
         pytest.param(

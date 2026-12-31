@@ -18,11 +18,11 @@
   sound, now gives the same image as a new simulator
 - Fixed the ultrasound elevational blur using a distance between the planes that came from the
   probe frequency. It now uses the real one, `elevational_height / num_el_samples`, with the same
-  2 mm blur width. Images of every probe with more than one elevational sample change slightly,
-  also without a probe switch; regenerate stored reference images. Probes with one elevational
-  sample are not affected
-- Fixed the ultrasound lateral blur being 0.65 times as wide as the lateral resolution of the
-  probe (wavelength x F-number). Images of the linear, curvilinear and phased probes change
+  2 mm blur width. Images of probes with more than one elevational sample change, for the shipped
+  probes hardly visibly, also without a probe switch. Probes with one elevational sample are not
+  affected
+- Fixed the ultrasound lateral blur being 0.65 times as wide, at the probe face, as the lateral
+  resolution of the probe (wavelength x F-number). Images of the linear, curvilinear and phased probes change
   visibly; regenerate stored reference images. Radial probes have no lateral blur and do not change
 - Added `SlangDiffDRRRenderer.render_batch`, which renders one DRR per pose in a single
   dispatch. `as_torch=True` on the CUDA device returns a `torch.Tensor` read on the GPU,

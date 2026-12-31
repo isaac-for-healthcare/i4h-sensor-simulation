@@ -56,7 +56,7 @@ static constexpr float PSF_SPEED_OF_SOUND = 1.54f;
  * @param stream CUDA stream
  * @param width Standard deviation of Gaussian representation of point spread function [mm]
  * @param dx Distance between two samples of the convolved axis [mm]. A one-tap kernel is returned
- *           if there is no such distance (zero or not finite).
+ *           if there is no such distance (not positive or not finite).
  * @param freq Optional frequency for cosine modulation [MHz]
  *
  * @returns 1D PSF kernel array
