@@ -21,7 +21,7 @@ The catheter integrator needs ``warp-lang`` and is imported on first use.
 
 from typing import Any
 
-from .composite import Absorber, composite
+from .composite import Absorber, SpectralAbsorber, composite
 from .rays import DetectorRays
 
 _WARP_EXPORTS = {"CatheterAttenuation", "CatheterMaterial", "PosedCatheter"}
@@ -35,4 +35,4 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__all__ = ["Absorber", "CatheterAttenuation", "CatheterMaterial", "DetectorRays", "PosedCatheter", "composite"]
+__all__ = ["Absorber", "CatheterAttenuation", "CatheterMaterial", "DetectorRays", "PosedCatheter", "SpectralAbsorber", "composite"]

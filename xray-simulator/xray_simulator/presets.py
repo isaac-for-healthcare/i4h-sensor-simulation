@@ -101,6 +101,10 @@ def config_from_dict(data: dict[str, Any]) -> SimulatorConfig:
     geometry, detector = document["geometry"], document["detector"]
     if geometry["source_to_isocenter_mm"] >= geometry["source_to_detector_mm"]:
         raise ValueError("geometry.source_to_isocenter_mm must be smaller than source_to_detector_mm")
+    try:
+        physics = XrayPhysics(**document["beam"])
+    except ValueError as exc:
+        raise ValueError(f"beam: {exc}") from exc
     post = document["post_processing"]
     try:
         display = DisplaySettings(**post["display"])
@@ -126,7 +130,7 @@ def config_from_dict(data: dict[str, Any]) -> SimulatorConfig:
             pixel_spacing_y_mm=detector["pixel_spacing_y_mm"],
             principal_point_px=None if principal_point is None else (principal_point[0], principal_point[1]),
         ),
-        physics=XrayPhysics(**document["beam"]),
+        physics=physics,
         display=display,
         realism=RealismSettings(**realism),
         output=OutputSettings(**document["output"]),
@@ -167,10 +171,17 @@ def config_to_dict(config: SimulatorConfig) -> dict[str, Any]:
         "preprocessing": preprocessing,
     }
     # Written only when set, so presets that do not use them still load on releases whose
-    # schema predates these keys; loading fills the null defaults back in.
+    # schema predates these keys; loading fills the defaults back in.
     for name in ("pixel_spacing_y_mm", "principal_point_px"):
         if (value := getattr(config.geometry, name)) is not None:
             data["detector"][name] = value
+    for name in ("kvp", "mas", "filtration_mm_al", "energy_dependent", "aec_target_photons", "aec_max_mas"):
+        if (value := getattr(config.physics, name)) != getattr(XrayPhysics, name):
+            cast(dict[str, Any], data["beam"])[name] = value
+    realism = cast(dict[str, Any], data["post_processing"])["realism"]
+    for name in ("scatter_fraction", "scatter_sigma_mm", "persistence", "sharpen_amount", "sharpen_sigma_px"):
+        if realism[name] == getattr(RealismSettings, name):
+            del realism[name]
     # Validate direct dataclass instances too, before any file can be overwritten.
     config_from_dict(data)
     return cast(dict[str, Any], json.loads(json.dumps(data, allow_nan=False)))

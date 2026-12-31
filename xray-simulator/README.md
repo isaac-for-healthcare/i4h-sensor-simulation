@@ -371,6 +371,9 @@ makes attenuators add in the exponent, so each one reports its own line integral
 renderer's rays and multiplies into the transmission. `xray_simulator.absorbers` holds the
 interface: `DetectorRays.for_pose` rebuilds the shader's ray grid on the CPU, any object
 with a `line_integral(rays)` method is an `Absorber`, and `composite` applies them.
+`render_frame(..., absorbers=[...])`, `render_cine` and `stream` do both for you and attenuate the
+beam before scatter, noise and exposure control. With `beam.energy_dependent` an absorber also
+names its materials through `attenuation_by_material(rays)`, as the catheter and the vessel do.
 `CatheterAttenuation` is the built-in catheter absorber.
 
 `xray_simulator.vessel` is optional and off unless you construct a `VesselContrast`. It

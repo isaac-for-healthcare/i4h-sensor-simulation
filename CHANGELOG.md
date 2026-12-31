@@ -2,7 +2,30 @@
 
 ## Unreleased
 
+- Added scatter, persistence and sharpening to the X-ray simulator's realism settings
+  (`post_processing.realism.scatter_fraction`, `scatter_sigma_mm`, `persistence`,
+  `sharpen_amount`, `sharpen_sigma_px`). All are off by default, which leaves images
+  unchanged, and are saved in a preset only when set. Persistence applies to
+  `render_cine()` and `stream()`; each call starts clean
+- Added X-ray tube settings to the X-ray simulator: `beam.kvp`, `beam.mas` and
+  `beam.filtration_mm_al`. With realism enabled they set the quantum noise from the photons
+  that reach each detector pixel, in place of `poisson_photons`. Not set by default, which
+  leaves images unchanged
+- Added energy-dependent attenuation to the X-ray simulator: with `beam.energy_dependent`, soft
+  tissue, bone, iodine and catheter follow the tube spectrum, so contrast falls as `beam.kvp`
+  rises. Needs a volume preprocessed with the `physical` HU-to-μ preset. Off by default
+- Added automatic exposure control, `beam.aec_target_photons` with `beam.aec_max_mas`, in place of
+  a fixed `beam.mas`; `Frame.mas` holds the exposure of each frame
+- `render_frame()`, `render_cine()` and `stream()` take `absorbers`, such as a catheter or a
+  contrast-filled vessel, and attenuate the beam before scatter, noise and exposure control
+
 - `CatheterAttenuation.line_integral_batch` integrates many catheters, each along its own projection, in one kernel launch and one upload, for a simulator rendering one frame per environment.
+
+- Fixed `CatheterAttenuation` and `VesselAttenuation` for a detector ray lying in the plane where
+  two segments meet: it was counted in both, or through rounding in neither, which drew a line
+  twice as dark or missing across a catheter or vessel. It is now split between the two. A ray
+  lying in the plane of a free end sees half the thickness, or less where the end segment is
+  shorter than 0.02 mm. Only rays passing a node within 0.01 mm of its plane change. Where a catheter bends, the narrow wedge its flat-ended spans leave remains
 
 - The ultrasound web example `examples/server.py` now reads its phantom and probes from JSON
   files: `--phantom` (objects as OBJ meshes or boxes, built-in materials, initial pose) and

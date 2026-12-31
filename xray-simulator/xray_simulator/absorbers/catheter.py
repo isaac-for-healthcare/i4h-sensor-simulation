@@ -24,8 +24,9 @@ Chords are solved analytically rather than sampled, because a half-millimetre sh
 than a sensible march step and sampling aliases it in and out of view along its length. Spans
 end flat rather than rounded, so consecutive spans meet at a shared plane instead of overlapping:
 solvers place nodes a fraction of a millimetre apart, and rounded ends would have several spans
-claiming the same material. What that leaves unmodelled is a wedge on the outside of each bend,
-roughly the radius times the half-angle, well under a pixel for a catheter.
+claiming the same material. A ray lying in a shared plane is split between the two
+spans. What flat ends leave unmodelled is a wedge on the outside of each bend, roughly the radius
+times the half-angle, well under a pixel for a catheter.
 
 Requires ``warp-lang`` (the ``warp`` extra).
 """
@@ -33,13 +34,13 @@ Requires ``warp-lang`` (the ``warp`` extra).
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
 import warp as wp
 
-from ._warp import read_out, torch_stream, warp_rays
+from ._warp import joint_cut, read_out, soften_joint, torch_stream, warp_rays
 from .rays import DetectorRays
 
 # Below this a span carries no geometry: its endpoints coincide and its axis is undefined.
@@ -83,6 +84,30 @@ class CatheterMaterial:
 
 
 @wp.func
+def _clipped_chord(
+    radial: wp.vec2, beam: wp.vec2, axial_offset: float, axial_direction: float, low: float, high: float
+) -> float:
+    """Length of the ray within the radius, on the beam, and between two planes across the axis."""
+    entry = radial[0]
+    exit_ = radial[1]
+    if exit_ > entry:
+        if wp.abs(axial_direction) > 1.0e-12:
+            first = (low - axial_offset) / axial_direction
+            second = (high - axial_offset) / axial_direction
+            entry = wp.max(entry, wp.min(first, second))
+            exit_ = wp.min(exit_, wp.max(first, second))
+        elif axial_offset < low or axial_offset > high:
+            exit_ = entry - 1.0
+    # A cylinder is convex, so this is one contiguous interval; keep the part of it that lies
+    # on the beam between the source and the detector.
+    entry = wp.max(entry, beam[0])
+    exit_ = wp.min(exit_, beam[1])
+    if exit_ > entry:
+        return exit_ - entry
+    return 0.0
+
+
+@wp.func
 def _cylinder_chord(
     origin: wp.vec3,
     direction: wp.vec3,
@@ -91,56 +116,55 @@ def _cylinder_chord(
     radius: float,
     span: float,
 ) -> float:
-    """Length of the ray lying inside one span, in the units of the endpoints."""
+    """Length of the ray lying inside one span, in the units of the endpoints.
+
+    A ray lying in an end plane is shared with the neighbouring span; see :func:`soften_joint`.
+    """
     axis = end - start
     length = wp.length(axis)
+    if length <= _MIN_SEGMENT_MM:
+        return 0.0
+    axis = axis / length
+    # Re-origin at the ray's closest approach to the span: from the source, hundreds of
+    # millimetres out, float32 loses a sub-millimetre radius in the squared offset. Chords
+    # are differences of the ray parameter, so only the beam limits need shifting back.
+    shift = wp.dot(0.5 * (start + end) - origin, direction)
+    local_origin = origin + direction * shift
+    offset = local_origin - start
+    axial_direction = wp.dot(direction, axis)
+    axial_offset = wp.dot(offset, axis)
+    radial_direction = direction - axis * axial_direction
+    radial_offset = offset - axis * axial_offset
+
+    # Within `radius` of the axis, from the quadratic in the plane normal to it.
+    quadratic = wp.dot(radial_direction, radial_direction)
+    radial = wp.dot(radial_offset, radial_offset) - radius * radius
+    entry = float(0.0)
+    exit_ = float(-1.0)
+    if quadratic > 1.0e-12:
+        linear = 2.0 * wp.dot(radial_direction, radial_offset)
+        discriminant = linear * linear - 4.0 * quadratic * radial
+        if discriminant > 0.0:
+            root = wp.sqrt(discriminant)
+            entry = (-linear - root) / (2.0 * quadratic)
+            exit_ = (-linear + root) / (2.0 * quadratic)
+    elif radial < 0.0:
+        # The ray runs along the axis inside the shaft, so only the end planes bound it.
+        entry = -1.0e30
+        exit_ = 1.0e30
+    if exit_ <= entry:
+        return 0.0
+
+    # Between the two end planes, which is what keeps neighbouring spans from overlapping.
+    interval = wp.vec2(entry, exit_)
+    beam = wp.vec2(-shift, span - shift)
+    start_joint = soften_joint(origin, direction, start, axis, radius)
+    end_joint = soften_joint(origin, direction, end, -axis, radius)
     chord = float(0.0)
-    if length > _MIN_SEGMENT_MM:
-        axis = axis / length
-        # Re-origin at the ray's closest approach to the span: from the source, hundreds of
-        # millimetres out, float32 loses a sub-millimetre radius in the squared offset. Chords
-        # are differences of the ray parameter, so only the beam limits need shifting back.
-        shift = wp.dot(0.5 * (start + end) - origin, direction)
-        local_origin = origin + direction * shift
-        offset = local_origin - start
-        axial_direction = wp.dot(direction, axis)
-        axial_offset = wp.dot(offset, axis)
-        radial_direction = direction - axis * axial_direction
-        radial_offset = offset - axis * axial_offset
-
-        # Within `radius` of the axis, from the quadratic in the plane normal to it.
-        quadratic = wp.dot(radial_direction, radial_direction)
-        radial = wp.dot(radial_offset, radial_offset) - radius * radius
-        entry = float(0.0)
-        exit_ = float(-1.0)
-        if quadratic > 1.0e-12:
-            linear = 2.0 * wp.dot(radial_direction, radial_offset)
-            discriminant = linear * linear - 4.0 * quadratic * radial
-            if discriminant > 0.0:
-                root = wp.sqrt(discriminant)
-                entry = (-linear - root) / (2.0 * quadratic)
-                exit_ = (-linear + root) / (2.0 * quadratic)
-        elif radial < 0.0:
-            # The ray runs along the axis inside the shaft, so only the end planes bound it.
-            entry = -1.0e30
-            exit_ = 1.0e30
-
-        # Between the two end planes, which is what keeps neighbouring spans from overlapping.
-        if exit_ > entry:
-            if wp.abs(axial_direction) > 1.0e-12:
-                first = -axial_offset / axial_direction
-                second = (length - axial_offset) / axial_direction
-                entry = wp.max(entry, wp.min(first, second))
-                exit_ = wp.min(exit_, wp.max(first, second))
-            elif axial_offset < 0.0 or axial_offset > length:
-                exit_ = entry - 1.0
-
-        # A cylinder is convex, so this is one contiguous interval; keep the part of it that lies
-        # on the beam between the source and the detector.
-        entry = wp.max(entry, -shift)
-        exit_ = wp.min(exit_, span - shift)
-        if exit_ > entry:
-            chord = exit_ - entry
+    for index in range(3):
+        cut = joint_cut(index, start_joint, end_joint)
+        if cut[0] > 0.0:
+            chord += cut[0] * _clipped_chord(interval, beam, axial_offset, axial_direction, cut[1], length + cut[2])
     return chord
 
 
@@ -203,6 +227,7 @@ class CatheterAttenuation:
         self._device = wp.get_device(device)
         self._line_integral: wp.array | None = None
         self._batch_line_integral: wp.array | None = None
+        self._parts: dict[str, CatheterAttenuation] | None = None
 
     @property
     def material(self) -> CatheterMaterial:
@@ -347,6 +372,23 @@ class CatheterAttenuation:
             )
         return read_out(buffer, as_torch=as_torch)
 
+    def attenuation_by_material(
+        self, points_mm: np.ndarray, radius_mm: float, rays: DetectorRays
+    ) -> dict[str, np.ndarray]:
+        """Return the line integral of the nitinol shaft and of the tungsten marker apart.
+
+        The coefficients of :class:`CatheterMaterial` are taken as the values at 60 keV, and the
+        marker follows the curve of tungsten, whatever metal its coefficient stands for. The
+        two parts add up to :meth:`line_integral`.
+        """
+        if self._parts is None:
+            device = str(self._device)
+            self._parts = {
+                "nitinol": CatheterAttenuation(replace(self._material, tip_mu_per_mm=0.0), device=device),
+                "tungsten": CatheterAttenuation(replace(self._material, shaft_mu_per_mm=0.0), device=device),
+            }
+        return {name: part.line_integral(points_mm, radius_mm, rays) for name, part in self._parts.items()}
+
     def posed(self, points_mm: np.ndarray, radius_mm: float) -> PosedCatheter:
         """This frame's catheter as an :class:`~xray_simulator.absorbers.Absorber`."""
         return PosedCatheter(self, np.asarray(points_mm, dtype=np.float32), float(radius_mm))
@@ -374,6 +416,9 @@ class PosedCatheter:
 
     def line_integral(self, rays: DetectorRays, *, as_torch: bool = False) -> Any:
         return self.attenuation.line_integral(self.points_mm, self.radius_mm, rays, as_torch=as_torch)
+
+    def attenuation_by_material(self, rays: DetectorRays) -> dict[str, np.ndarray]:
+        return self.attenuation.attenuation_by_material(self.points_mm, self.radius_mm, rays)
 
 
 __all__ = ["CatheterAttenuation", "CatheterMaterial", "PosedCatheter"]

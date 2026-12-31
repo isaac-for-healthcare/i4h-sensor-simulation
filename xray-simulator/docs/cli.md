@@ -60,18 +60,24 @@ phantom is already labeled LPS.
 | Scaling, windowing, gamma | `post_processing.display.scaling`, `log_window`, `window`, `gamma` |
 | Gain and offset | `post_processing.realism.gain`, `bias` |
 | Noise and detector blur | `post_processing.realism.poisson_photons`, `gaussian_sigma`, `blur_sigma_px`, `seed` |
+| Scatter | `post_processing.realism.scatter_fraction`, `scatter_sigma_mm` |
+| Persistence between frames | `post_processing.realism.persistence` |
+| Sharpening | `post_processing.realism.sharpen_amount`, `sharpen_sigma_px` |
 | Enable intensity effects | `post_processing.realism.enabled` |
 | Incident intensity and sampling | `beam.i0`, `beam.step_mm` |
+| Tube voltage, exposure and filtration | `beam.kvp`, `beam.mas`, `beam.filtration_mm_al` |
+| Contrast that follows the tube spectrum | `beam.energy_dependent` |
+| Automatic exposure control | `beam.aec_target_photons`, `beam.aec_max_mas` |
 | Geometry | `geometry.source_to_detector_mm`, `geometry.source_to_isocenter_mm` |
 | Detector | `detector.width_px`, `detector.height_px`, `detector.pixel_spacing_mm`, `pixel_spacing_y_mm`, `principal_point_px` |
 | HU clipping and transfer function | `preprocessing.clip_hu`, `hu_clip_min`, `hu_clip_max`, `hu_to_mu` |
 | Image format and retained intensity | `output.format`, `output.keep_intensity` |
 
-Set `realism.enabled: true` to apply gain/bias, Poisson noise, Gaussian noise, then
-blur before display mapping. The same explicit enable flag applies in the API
-and launcher. `i0` is an uncalibrated intensity surrogate. Noise and blur expose
-existing approximations; scatter, persistence, sharpening, physical detector ADC
-and calibrated dose/AEC are not implemented. See the [schema reference](preset-schema.md)
+Set `realism.enabled: true` to apply scatter, the photon noise of the tube settings,
+gain/bias, Poisson noise, Gaussian noise, blur, persistence, then sharpening before display mapping. The same explicit enable flag
+applies in the API and launcher. `i0` is an uncalibrated intensity surrogate. The effects
+are approximations, not a calibrated detector model; physical detector ADC and
+patient dose are not implemented. See the [schema reference](preset-schema.md)
 for all fields, units, defaults, and validation rules.
 
 ## Launcher controls
@@ -87,7 +93,7 @@ The launcher accepts only the configuration path and run-specific inputs/actions
 | `--rotation-deg RX RY RZ` | Raw Euler rotation (ZXY convention), mutually exclusive with `--view`; defaults to zero. |
 | `--translation-mm X Y Z` | Isocenter displacement from volume center. |
 | `--frames N`, `--fps RATE` | Repeat the pose; FPS is sequence metadata, not exposure or pacing. |
-| `--calibrate-display LOW HIGH` | Fit and freeze a log window using these first-view percentiles; default is no calibration. |
+| `--calibrate-display LOW HIGH` | Fit and freeze a log window using these first-view percentiles, measured before realism effects; default is no calibration. |
 | `--dryrun` / `--dry-run` | Validate and print the resolved plan. |
 
 Paths, including a relative `output.output_dir`, are interpreted from the process
@@ -127,8 +133,9 @@ preset's `save_to_disk` flag. It disables the simulator's automatic frame writer
 to keep a single export path. `run.json` records the effective reusable `preset`,
 input, preprocessing, volume metadata, pose, frame count, and FPS. Calibration
 updates the recorded display window. Fixed seeds reproduce a run while advancing
-per frame; a null seed requests fresh randomness. Independent draws do not model
-temporal detector persistence.
+per frame; a null seed requests fresh randomness. The draws are independent between
+frames. `realism.persistence` then carries part of each frame into the next, starting
+clean at frame 0; since `--frames` repeats one pose, there it averages the noise.
 
 ## Direct Docker usage
 

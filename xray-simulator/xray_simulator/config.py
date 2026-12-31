@@ -21,6 +21,7 @@ All configs are frozen dataclasses with sensible defaults for clinical C-arm geo
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -164,8 +165,8 @@ class CarmGeometry:
 class XrayPhysics:
     """X-ray physics configuration.
 
-    Controls the physical parameters of the X-ray simulation: ray-marching resolution and
-    incident beam intensity. How the resulting intensity is turned into displayable pixels
+    Controls the physical parameters of the X-ray simulation: ray-marching resolution,
+    incident beam intensity and, optionally, the exposure of the X-ray tube. How the resulting intensity is turned into displayable pixels
     is a separate concern, configured by :class:`DisplaySettings`.
 
     Attributes:
@@ -175,12 +176,70 @@ class XrayPhysics:
             it True selects ``"per_frame"`` scaling and False selects ``"transmission"``.
         invert: Deprecated. Leave as None and use ``DisplaySettings.polarity``; setting it
             True selects ``"diagnostic"`` polarity and False selects ``"fluoro"``.
+        kvp: Tube voltage in kV, from 40 to 150. Set together with ``mas``; None for both
+            leaves the tube out.
+        mas: Tube current-time product of one frame, in mAs. With the tube set and realism
+            enabled, the quantum noise follows from the photons that reach each pixel, see
+            :func:`xray_simulator.beam.photons_per_pixel`. Brightness stays with ``i0``.
+        filtration_mm_al: Total filtration of the tube, in mm of aluminum, from 0.5 to 50.
+        energy_dependent: If True, the attenuation of soft tissue, bone, contrast and catheter
+            follows the tube spectrum, so contrast falls as ``kvp`` rises. Needs ``kvp`` and a
+            volume preprocessed with the ``physical`` HU to μ preset. ``mas`` may then stay
+            None for an image without quantum noise.
+        aec_target_photons: Automatic exposure control, instead of ``mas``: each frame gets the
+            mAs at which this many photons per pixel, on average, pass the tissue in the image
+            center. Set together with ``kvp`` and ``aec_max_mas``.
+        aec_max_mas: Highest mAs the exposure control may use for one frame.
+
+    Without ``energy_dependent``, ``kvp`` sets the photon count and the beam quality only; the
+    attenuation of the volume comes from the HU to μ mapping.
+
+    Raises:
+        ValueError: If a tube setting is out of range or set without the others it needs.
     """
 
     step_mm: float = 0.5
     i0: float = 1.0
     normalize: bool | None = None
     invert: bool | None = None
+    kvp: float | None = None
+    mas: float | None = None
+    filtration_mm_al: float = 2.5
+    energy_dependent: bool = False
+    aec_target_photons: float | None = None
+    aec_max_mas: float | None = None
+
+    @property
+    def counts_photons(self) -> bool:
+        """Whether an exposure is set, fixed or automatic, which gives the quantum noise."""
+        return self.mas is not None or self.aec_target_photons is not None
+
+    def __post_init__(self) -> None:
+        if self.energy_dependent and self.kvp is None:
+            raise ValueError("energy_dependent needs kvp")
+        if (self.aec_target_photons is None) != (self.aec_max_mas is None):
+            raise ValueError("aec_target_photons and aec_max_mas must be set together")
+        if self.aec_target_photons is not None and self.mas is not None:
+            raise ValueError("aec_target_photons replaces mas; set only one of them")
+        if self.aec_target_photons is not None and self.kvp is None:
+            raise ValueError("aec_target_photons needs kvp")
+        if (self.kvp is None) != (not self.counts_photons) and not self.energy_dependent:
+            raise ValueError("kvp must be set together with mas or aec_target_photons")
+        # Written so that NaN fails every check.
+        if not 0.5 <= self.filtration_mm_al <= 50.0:
+            raise ValueError(f"filtration_mm_al must be from 0.5 to 50, got {self.filtration_mm_al}")
+        if self.kvp is None:
+            if self.filtration_mm_al != XrayPhysics.filtration_mm_al:
+                raise ValueError("filtration_mm_al has no effect without kvp")
+            return
+        if not 40.0 <= self.kvp <= 150.0:
+            raise ValueError(f"kvp must be from 40 to 150, got {self.kvp}")
+        for name in ("mas", "aec_target_photons", "aec_max_mas"):
+            value = getattr(self, name)
+            if value is not None and not 0.0 < value < math.inf:
+                raise ValueError(f"{name} must be finite and positive, got {value}")
+        if not 0.0 < self.i0 < math.inf:
+            raise ValueError(f"i0 must be finite and positive with kvp, got {self.i0}")
 
 
 @dataclass(frozen=True)
@@ -613,11 +672,23 @@ class RealismSettings:
         enabled: If True, apply realism effects.
         gain: Linear intensity scaling factor.
         bias: Intensity offset (added after gain).
-        poisson_photons: Photon count for Poisson noise (0 = disabled).
+        poisson_photons: Photon count for Poisson noise (0 = disabled). Cannot be combined with
+            the tube settings ``XrayPhysics.kvp`` and ``mas``, which give the photon count.
         gaussian_sigma: Gaussian noise sigma (0 = disabled).
         blur_sigma_px: Gaussian blur sigma in pixels (0 = disabled).
         seed: Random seed for reproducibility (None = random). Cine and stream frames use
             ``seed + frame_idx``; single-frame renders use ``seed``.
+        scatter_fraction: Share of the detected signal of the whole frame that is scatter,
+            S / (P + S), in [0, 1) (0 = disabled). Lowers the contrast of small details by
+            this fraction.
+        scatter_sigma_mm: Gaussian width of the scatter haze in mm at the detector.
+        persistence: Share of the previous frame, before sharpening, kept in each cine or stream frame, in
+            [0, 1) (0 = disabled). Single-frame renders have no previous frame.
+        sharpen_amount: Unsharp-mask strength (0 = disabled).
+        sharpen_sigma_px: Gaussian width of the unsharp mask in pixels.
+
+    Raises:
+        ValueError: If a scatter, persistence or sharpening value is out of range.
     """
 
     enabled: bool = False
@@ -627,6 +698,22 @@ class RealismSettings:
     gaussian_sigma: float = 0.0
     blur_sigma_px: float = 0.0
     seed: int | None = 0
+    scatter_fraction: float = 0.0
+    scatter_sigma_mm: float = 30.0
+    persistence: float = 0.0
+    sharpen_amount: float = 0.0
+    sharpen_sigma_px: float = 1.0
+
+    def __post_init__(self) -> None:
+        # Written so that NaN fails every check.
+        for name in ("scatter_fraction", "persistence"):
+            if not 0.0 <= getattr(self, name) < 1.0:
+                raise ValueError(f"{name} must be in [0, 1), got {getattr(self, name)}")
+        if not 0.0 <= self.sharpen_amount < math.inf:
+            raise ValueError(f"sharpen_amount must be finite and non-negative, got {self.sharpen_amount}")
+        for name in ("scatter_sigma_mm", "sharpen_sigma_px"):
+            if not 0.0 < getattr(self, name) < math.inf:
+                raise ValueError(f"{name} must be finite and positive, got {getattr(self, name)}")
 
 
 @dataclass(frozen=True)
@@ -757,6 +844,10 @@ class SimulatorConfig:
     backend: Literal["slang"] = "slang"
     preprocessing: PreprocessingSettings = field(default_factory=PreprocessingSettings)
 
+    def __post_init__(self) -> None:
+        if self.physics.counts_photons and self.realism.poisson_photons > 0.0:
+            raise ValueError("poisson_photons cannot be combined with mas or aec_target_photons, which give the photon count")
+
     @classmethod
     def for_appearance(cls, preset: str, **kwargs) -> "SimulatorConfig":
         """Return a config using a named display preset.
@@ -783,7 +874,7 @@ class SimulatorConfig:
         return config_from_dict(data)
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a validated v1 preset with all defaults explicit.
+        """Return a validated v1 preset with defaults explicit, except optional fields not set.
 
         Deprecated physics.normalize/invert flags are resolved into display
         settings, preserving their appearance while emitting the existing warning.

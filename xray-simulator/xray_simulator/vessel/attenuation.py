@@ -48,14 +48,15 @@ Requires ``warp-lang`` (the ``warp`` extra).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
 import warp as wp
 
-from ..absorbers._warp import read_out, torch_stream, warp_rays
+from ..absorbers._warp import JOINT_BLEND_MM, joint_cut, read_out, soften_joint, torch_stream, warp_rays
 from ..absorbers.rays import DetectorRays
+from ..spectral import REFERENCE_ENERGY_KEV, mass_attenuation_cm2_per_g
 from .state import VesselState
 
 #: Segments shorter than this carry no geometry worth a chord, and a degenerate axis makes the
@@ -80,76 +81,10 @@ def _clip_halfspace(low: float, high: float, constant: float, rate: float) -> wp
 
 
 @wp.func
-def _frustum_chord(
-    origin: wp.vec3,
-    direction: wp.vec3,
-    start: wp.vec3,
-    end: wp.vec3,
-    radius_start: float,
-    radius_end: float,
-    normal_start: wp.vec3,
-    normal_end: wp.vec3,
-    span: float,
-) -> wp.vec2:
-    """Chord length through one truncated cone, and the axial coordinate of its midpoint.
-
-    The midpoint comes back because attenuation varies linearly along the segment, so the mean
-    of a linear function over the chord is its value at the chord's centre -- exact, and one
-    evaluation instead of a quadrature.
-
-    Returns:
-        ``(chord_length, axial_fraction)``, where the fraction is the chord midpoint's position
-        along the segment in ``[0, 1]``. A length of zero means the ray misses.
-    """
-    axis_vector = end - start
-    length = wp.length(axis_vector)
-    if length <= _MIN_SEGMENT_MM:
-        return wp.vec2(0.0, 0.0)
-
-    # Solve relative to the ray's closest approach to the segment rather than the source. The
-    # source sits hundreds of millimetres away, and in float32 a squared offset that large
-    # swallows a radius of a fraction of a millimetre, so thin lumens vanished. Re-origining
-    # makes every term O(segment size); the ray parameter shifts by `shift` and chords, being
-    # differences of it, are unchanged.
-    shift = wp.dot(0.5 * (start + end) - origin, direction)
-    local_origin = origin + direction * shift
-
-    axis = axis_vector / length
-    offset = local_origin - start
-    axial_offset = wp.dot(offset, axis)
-    axial_direction = wp.dot(direction, axis)
-    radial_offset = offset - axis * axial_offset
-    radial_direction = direction - axis * axial_direction
-
-    taper = (radius_end - radius_start) / length
-    radius_at_origin = radius_start + taper * axial_offset
-    radius_rate = taper * axial_direction
-
-    # Clip to the joint planes first. Each is shared with the neighbouring segment, so the sign
-    # has to be chosen from this segment's own axis to keep its own body: the neighbour makes the
-    # opposite choice at the same node and the two half-spaces partition the joint exactly.
-    plane_start = normal_start
-    if wp.dot(normal_start, axis) < 0.0:
-        plane_start = -normal_start
-    plane_end = normal_end
-    if wp.dot(normal_end, axis) < 0.0:
-        plane_end = -normal_end
-    bounds = _clip_halfspace(-shift, span - shift, wp.dot(offset, plane_start), wp.dot(direction, plane_start))
-    bounds = _clip_halfspace(bounds[0], bounds[1], wp.dot(end - local_origin, plane_end), -wp.dot(direction, plane_end))
-    # A mitred plane leans past its node, far enough in a tight turn that the linear radius can
-    # cross zero into the mirror cone on the far side of the apex. Clipping to where the radius
-    # is still positive removes that without assuming the plane stays near the end of the axis.
-    bounds = _clip_halfspace(bounds[0], bounds[1], radius_at_origin, radius_rate)
-    low = bounds[0]
-    high = bounds[1]
+def _within_cone(low: float, high: float, quadratic: float, linear: float, constant: float) -> wp.vec2:
+    """The part of ``[low, high]`` where the ray is inside the cone, reversed when there is none."""
     if high <= low:
-        return wp.vec2(0.0, 0.0)
-
-    # Containment is |radial(t)| <= R(t) with R linear in t, which squares to a quadratic.
-    quadratic = wp.dot(radial_direction, radial_direction) - radius_rate * radius_rate
-    linear = 2.0 * (wp.dot(radial_direction, radial_offset) - radius_at_origin * radius_rate)
-    constant = wp.dot(radial_offset, radial_offset) - radius_at_origin * radius_at_origin
-
+        return wp.vec2(1.0, -1.0)
     entry = float(0.0)
     exit_ = float(-1.0)
     if wp.abs(quadratic) > 1.0e-12:
@@ -190,10 +125,121 @@ def _frustum_chord(
         entry = low
         exit_ = high
 
-    if exit_ <= entry:
+    return wp.vec2(entry, exit_)
+
+
+@wp.func
+def _segment_interval(
+    beam: wp.vec2,
+    start_plane: wp.vec2,
+    end_plane: wp.vec2,
+    start_shift: float,
+    end_shift: float,
+    radius: wp.vec2,
+    cone: wp.vec3,
+) -> wp.vec2:
+    """The part of ``beam`` inside a segment whose end planes are moved along the axis by the shifts.
+
+    The planes and the radius are given as ``(constant, rate)`` along the ray, the cone as the
+    coefficients of its quadratic.
+    """
+    bounds = _clip_halfspace(beam[0], beam[1], start_plane[0] - start_shift, start_plane[1])
+    bounds = _clip_halfspace(bounds[0], bounds[1], end_plane[0] + end_shift, end_plane[1])
+    # A mitred plane leans past its node, far enough in a tight turn that the linear radius can
+    # cross zero into the mirror cone on the far side of the apex. Clipping to where the radius
+    # is still positive removes that without assuming the plane stays near the end of the axis.
+    bounds = _clip_halfspace(bounds[0], bounds[1], radius[0], radius[1])
+    return _within_cone(bounds[0], bounds[1], cone[0], cone[1], cone[2])
+
+
+@wp.func
+def _frustum_chord(
+    origin: wp.vec3,
+    direction: wp.vec3,
+    start: wp.vec3,
+    end: wp.vec3,
+    radius_start: float,
+    radius_end: float,
+    normal_start: wp.vec3,
+    normal_end: wp.vec3,
+    span: float,
+) -> wp.vec2:
+    """Chord length through one truncated cone, and the axial coordinate of its midpoint.
+
+    The midpoint comes back because attenuation varies linearly along the segment, so the mean
+    of a linear function over the chord is its value at the chord's centre -- exact, and one
+    evaluation instead of a quadrature.
+
+    Returns:
+        ``(chord_length, axial_fraction)``, where the fraction is the chord midpoint's position
+        along the segment in ``[0, 1]``. A length of zero means the ray misses. A ray lying in
+        a joint plane is shared with the neighbouring segment; see :func:`soften_joint`.
+    """
+    axis_vector = end - start
+    length = wp.length(axis_vector)
+    if length <= _MIN_SEGMENT_MM:
         return wp.vec2(0.0, 0.0)
-    midpoint_axial = axial_offset + 0.5 * (entry + exit_) * axial_direction
-    return wp.vec2(exit_ - entry, wp.clamp(midpoint_axial / length, 0.0, 1.0))
+
+    # Solve relative to the ray's closest approach to the segment rather than the source. The
+    # source sits hundreds of millimetres away, and in float32 a squared offset that large
+    # swallows a radius of a fraction of a millimetre, so thin lumens vanished. Re-origining
+    # makes every term O(segment size); the ray parameter shifts by `shift` and chords, being
+    # differences of it, are unchanged.
+    shift = wp.dot(0.5 * (start + end) - origin, direction)
+    local_origin = origin + direction * shift
+
+    axis = axis_vector / length
+    offset = local_origin - start
+    axial_offset = wp.dot(offset, axis)
+    axial_direction = wp.dot(direction, axis)
+    radial_offset = offset - axis * axial_offset
+    radial_direction = direction - axis * axial_direction
+
+    taper = (radius_end - radius_start) / length
+    radius_at_origin = radius_start + taper * axial_offset
+    radius_rate = taper * axial_direction
+
+    # Clip to the joint planes first. Each is shared with the neighbouring segment, so the sign
+    # has to be chosen from this segment's own axis to keep its own body: the neighbour makes the
+    # opposite choice at the same node and the two half-spaces partition the joint exactly.
+    plane_start = normal_start
+    if wp.dot(normal_start, axis) < 0.0:
+        plane_start = -normal_start
+    plane_end = normal_end
+    if wp.dot(normal_end, axis) < 0.0:
+        plane_end = -normal_end
+
+    # Containment is |radial(t)| <= R(t) with R linear in t, which squares to a quadratic.
+    quadratic = wp.dot(radial_direction, radial_direction) - radius_rate * radius_rate
+    linear = 2.0 * (wp.dot(radial_direction, radial_offset) - radius_at_origin * radius_rate)
+    constant = wp.dot(radial_offset, radial_offset) - radius_at_origin * radius_at_origin
+
+    start_planes = wp.vec2(wp.dot(offset, plane_start), wp.dot(direction, plane_start))
+    end_planes = wp.vec2(wp.dot(end - local_origin, plane_end), -wp.dot(direction, plane_end))
+    beam = wp.vec2(-shift, span - shift)
+    cone = wp.vec3(quadratic, linear, constant)
+    radius = wp.vec2(radius_at_origin, radius_rate)
+
+    # Most rays miss most segments, so ask first with both planes as far out as they can go.
+    widest = _segment_interval(beam, start_planes, end_planes, -2.0 * JOINT_BLEND_MM, 2.0 * JOINT_BLEND_MM, radius, cone)
+    if widest[1] <= widest[0]:
+        return wp.vec2(0.0, 0.0)
+
+    start_joint = soften_joint(origin, direction, start, plane_start, radius_start)
+    end_joint = soften_joint(origin, direction, end, -plane_end, radius_end)
+    total = float(0.0)
+    fraction = float(0.0)
+    for index in range(3):
+        cut = joint_cut(index, start_joint, end_joint)
+        if cut[0] > 0.0:
+            inside = _segment_interval(beam, start_planes, end_planes, cut[1], cut[2], radius, cone)
+            if inside[1] > inside[0]:
+                chord = cut[0] * (inside[1] - inside[0])
+                midpoint_axial = axial_offset + 0.5 * (inside[0] + inside[1]) * axial_direction
+                total += chord
+                # A running mean weighted by length, which leaves the usual single cut untouched.
+                fraction += (wp.clamp(midpoint_axial / length, 0.0, 1.0) - fraction) * (chord / total)
+    return wp.vec2(total, fraction)
 
 
 @wp.kernel
@@ -515,6 +561,19 @@ class PosedVessel:
     def line_integral(self, rays: DetectorRays, *, as_torch: bool = False) -> Any:
         return self.attenuation.line_integral(self.state, rays, as_torch=as_torch)
 
+    def attenuation_by_material(self, rays: DetectorRays) -> dict[str, np.ndarray]:
+        """Return the iodine's line integral at 60 keV, ``(envs, height, width)``.
+
+        It follows from the iodine concentration, so the HU range of the attenuation curve does
+        not limit it. A state without a concentration counts its attenuation as iodine.
+        """
+        state = self.state
+        if state.concentration_mg_per_ml is not None:
+            # mg/mL times cm^2/g is 1e-3 per cm, or 1e-4 per mm.
+            per_mg = 1e-4 * float(mass_attenuation_cm2_per_g("iodine", REFERENCE_ENERGY_KEV))
+            state = replace(state, mu_per_mm=per_mg * state.concentration_mg_per_ml)
+        return {"iodine": self.attenuation.line_integral(state, rays)}
+
 
 def _joint_normals(points: np.ndarray, edges: np.ndarray, unit: np.ndarray) -> np.ndarray:
     """One plane direction per node, shared by every segment meeting there.
@@ -535,7 +594,7 @@ def _joint_normals(points: np.ndarray, edges: np.ndarray, unit: np.ndarray) -> n
 
     A node where more than two segments meet has no plane separating all of them. The average is
     still shared, so a parent does not overlap its children, but the children overlap each other
-    within a radius of the bifurcation.
+    within a radius of the bifurcation. A ray lying in that plane sees the mean of its two sides.
     """
     # Any one incident direction, as the reference each node's contributions are aligned to.
     # Which one is arbitrary and the bisector does not depend on it, only its overall sign does.

@@ -45,6 +45,11 @@ Each detector pixel corresponds to a ray from the X-ray source through the volum
 6. Accumulate line integral (Riemann sum): `∫μ ds ≈ Σ μ(pᵢ) · Δs`
 7. Apply Beer-Lambert: `I = I₀ · exp(−Σμ·Δs)`
 
+With `XrayPhysics.energy_dependent` the exponential is summed over the tube spectrum, with one
+line integral per material: `I = I₀ · Σₑ wₑ · exp(−Σₘ ∫μₘ ds · ratioₘ(E))`, where `ratioₘ` is the
+material's NIST mass attenuation at energy `E` over the one at 60 keV. See
+[energy-dependent attenuation](preset-schema.md#energy-dependent-attenuation).
+
 > **Note:** The step size (`step_mm`) controls accuracy vs. performance — smaller steps are more accurate but slower.
 
 ### World Frame and Pose Convention
@@ -171,8 +176,8 @@ print(trans.grad)  # ∂L/∂translation
 | ----- | ----------- |
 | `SimulatorConfig` | Top-level config bundling geometry, physics, realism |
 | `CarmGeometry` | C-arm geometry (SDD, SID, detector size, pixel spacing) |
-| `XrayPhysics` | X-ray physics (step size, intensity, normalization) |
-| `RealismSettings` | Post-processing (noise, blur, gain/bias) |
+| `XrayPhysics` | X-ray physics (step size, intensity, tube voltage, mAs, filtration, energy dependence and exposure control) |
+| `RealismSettings` | Post-processing (scatter, gain/bias, noise, blur, persistence, sharpening) |
 | `OutputSettings` | Output options (save to disk, format, directory) |
 | `MetricsSettings` | Performance tracking options |
 | `PreprocessingSettings` | HU clipping and mapping settings |
@@ -185,7 +190,7 @@ print(trans.grad)  # ∂L/∂translation
 | Method | Description |
 | ------ | ----------- |
 | `from_preset(path)` | Load and validate a versioned JSON/YAML preset without initializing a GPU |
-| `save_preset(path)` | Validate and save all settings and defaults to JSON/YAML |
+| `save_preset(path)` | Validate and save all settings and defaults to JSON/YAML; the newer optional fields only when set |
 | `from_dict(data)` / `to_dict()` | Convert between a preset document and the existing configuration classes |
 
 The package-level `get_preset_schema()` returns the bundled JSON Schema. See the
@@ -205,9 +210,9 @@ The package-level `get_preset_schema()` returns the bundled JSON Schema. See the
 
 | Method | Description |
 | ------ | ----------- |
-| `render_frame(rotation, translation)` | Render single frame at pose |
-| `render_cine(poses, fps)` | Render sequence of frames |
-| `stream(pose_generator, max_frames)` | Stream frames from pose iterator |
+| `render_frame(rotation, translation, absorbers=())` | Render single frame at pose, with a catheter or contrast in the beam |
+| `render_cine(poses, fps, absorbers=None)` | Render sequence of frames; `absorbers` has one sequence per pose |
+| `stream(pose_generator, max_frames, absorbers=None)` | Stream frames from pose iterator; `absorbers` yields one sequence per frame |
 | `get_metrics()` | Get performance metrics (FPS, jitter) |
 | `isocenter_translation(point)` | Pose translation that aims the isocenter at a patient point |
 | `volume_center_xyz_mm` | World position the C-arm rotates about at zero translation |
@@ -237,6 +242,7 @@ The package-level `get_preset_schema()` returns the bundled JSON Schema. See the
 | --------------- | ----------- |
 | `image` | Rendered image as numpy array (H, W), float32 in [0, 1] |
 | `pose` | Pose at which frame was rendered |
+| `mas` | Exposure of the frame in mAs, fixed or from the exposure control; `None` without one |
 | `save(path)` | Save to a PNG, NPY, or NPZ file |
 
 **CineSequence:**
@@ -269,6 +275,12 @@ config = SimulatorConfig(
     physics=XrayPhysics(
         step_mm=0.5,                    # Ray-march step size (smaller = more accurate)
         i0=1.0,                         # Unattenuated intensity
+        kvp=80.0,                       # Tube voltage (kV); None = no tube model
+        mas=0.5,                        # Tube current-time product per frame (mAs), sets the noise
+        filtration_mm_al=2.5,           # Total tube filtration (mm Al)
+        energy_dependent=False,         # Contrast follows the spectrum; needs the "physical" HU curve
+        aec_target_photons=None,        # Automatic exposure instead of mas: photons per pixel behind tissue
+        aec_max_mas=None,               # Highest mAs of that control
     ),
     display=DisplaySettings(
         polarity="fluoro",              # Dense structures dark, as on a fluoro monitor
@@ -279,10 +291,15 @@ config = SimulatorConfig(
         enabled=True,                   # Enable post-processing
         gain=1.0,                       # Intensity scaling
         bias=0.0,                       # Intensity offset
-        poisson_photons=0.0,            # Poisson noise (0=disabled)
+        poisson_photons=0.0,            # Poisson noise (0=disabled); not with mas or exposure control
         gaussian_sigma=0.02,            # Gaussian noise sigma
         blur_sigma_px=0.5,              # Gaussian blur sigma in pixels
         seed=0,                         # Random seed for reproducibility
+        scatter_fraction=0.0,           # Scatter share of the signal, S / (P + S) (0=disabled)
+        scatter_sigma_mm=30.0,          # Scatter haze width at the detector (mm)
+        persistence=0.0,                # Share of the previous frame kept, cine/stream (0=disabled)
+        sharpen_amount=0.0,             # Unsharp-mask strength (0=disabled)
+        sharpen_sigma_px=1.0,           # Unsharp-mask width in pixels
     ),
     backend="slang",                    # Rendering backend
 )
@@ -458,7 +475,7 @@ user-supplied μ values.
 Anchors are from the [NIST XCOM water](https://physics.nist.gov/PhysRefData/XrayMassCoef/ComTab/water.html)
 and [cortical bone](https://physics.nist.gov/PhysRefData/XrayMassCoef/ComTab/bone.html)
 mass attenuation tables (Hubbell & Seltzer; ICRU-44 compositions), retrieved 2026-08-12.
-There is no energy interpolation.
+The curve itself has no energy dependence; `XrayPhysics.energy_dependent` adds it when rendering.
 
 The mapping used for a conversion is stored in `VolumeMetadata.hu_to_mu`, so a cached
 `mu_volume.npy` can be traced back to the curve that produced it.

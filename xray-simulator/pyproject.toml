@@ -66,7 +66,7 @@ where = ["."]
 include = ["xray_simulator*"]
 
 [tool.setuptools.package-data]
-xray_simulator = ["schemas/*.json"]
+xray_simulator = ["schemas/*.json", "data/*.csv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
