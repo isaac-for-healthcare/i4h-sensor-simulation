@@ -570,16 +570,12 @@ def test_settings_left_off_change_nothing(make_simulator, monkeypatch):
 # --- real renderer ----------------------------------------------------------------------------
 
 
+@pytest.mark.gpu
 def test_gpu_split_render_matches_the_ordinary_one(monkeypatch):
     volume = preprocess(phantom_hu())
     geometry = CarmGeometry(detector_height_px=64, detector_width_px=64, pixel_spacing_mm=2.0)
     ordinary = SimulatorConfig(geometry=geometry).with_output(keep_intensity=True)
-    try:
-        expected = xray_simulator(volume, ordinary).render_frame(pose=Pose.ap()).intensity
-    except RuntimeError as error:
-        if "Failed to create device" not in str(error):
-            raise
-        pytest.skip("no GPU")
+    expected = xray_simulator(volume, ordinary).render_frame(pose=Pose.ap()).intensity
     monkeypatch.setattr("xray_simulator.spectral.reduced_spectrum", lambda *_: (np.array([60.0]), np.array([1.0])))
     spectral = replace(ordinary, physics=replace(ordinary.physics, **ENERGY))
     intensity = xray_simulator(volume, spectral).render_frame(pose=Pose.ap()).intensity
