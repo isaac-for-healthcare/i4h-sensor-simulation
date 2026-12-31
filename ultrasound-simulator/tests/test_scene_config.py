@@ -668,6 +668,96 @@ def test_multi_cube_images_show_the_inner_cubes_for_every_probe(rs):
         assert darker >= 0.001, (key, darker)
 
 
+def render_multi_cube(rs, probes):
+    """Render the probes in order on one new simulator and return every image.
+
+    ``probes`` may be a generator that changes a probe between two frames.
+    """
+    materials = rs.Materials()
+    world = scene_config.build_world(load(MULTI_CUBE_JSON), materials, rs, "mesh")
+    simulator = rs.RaytracingUltrasoundSimulator(world, materials)
+    sim_params = scene_config.build_sim_params(rs)
+    sim_params.enable_cuda_timing = False
+    # The filters under test are the PSFs, so the convolution must run.
+    assert sim_params.conv_psf
+    images = [simulator.simulate(probe, sim_params).copy() for probe in probes]
+    del simulator, world, materials
+    assert all(np.all(np.isfinite(image)) for image in images)
+    return images
+
+
+def shipped_probe(rs, name):
+    return scene_config.build_probes(load(PROBES_JSON), load(MULTI_CUBE_JSON), rs)[name]
+
+
+def linear_probe(rs, **overrides):
+    """Return the shipped linear probe with some keyword arguments replaced."""
+    probe_cfg = {"linear": copy.deepcopy(load(PROBES_JSON)["linear"])}
+    probe_cfg["linear"]["kwargs"].update(overrides)
+    return scene_config.build_probes(probe_cfg, load(MULTI_CUBE_JSON), rs)["linear"]
+
+
+def assert_last_image_matches_a_new_simulator(rs, probes, expected_probe):
+    """The last of ``probes`` must render as ``expected_probe`` does on its own simulator."""
+    switched = render_multi_cube(rs, probes)[-1]
+    fresh = render_multi_cube(rs, [expected_probe])[0]
+    print(f"{100 * np.mean(switched != fresh):.3f} % of pixels differ from a new simulator")
+    np.testing.assert_array_equal(switched, fresh)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("before", "after"), list(itertools.permutations(("curvilinear", "linear", "phased"), 2))
+)
+def test_switching_between_shipped_probes_matches_a_new_simulator(rs, before, after):
+    probes = [shipped_probe(rs, before), shipped_probe(rs, after)]
+    assert_last_image_matches_a_new_simulator(rs, probes, shipped_probe(rs, after))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "steps",
+    [
+        pytest.param([{}, {}], id="unchanged"),
+        pytest.param([{"f_num": 0.5}, {"f_num": 4.0}], id="f_num"),
+        pytest.param([{}, {"speed_of_sound": 1.40}], id="speed_of_sound"),
+        pytest.param([{}, {"frequency": 3.5}], id="frequency"),
+        pytest.param([{}, {"elevational_height": 7.0}], id="elevational_height"),
+        # The frequency changes while the elevational filter is not in use.
+        pytest.param(
+            [{}, {"num_el_samples": 1, "frequency": 3.5}, {"frequency": 3.5}],
+            id="frequency_while_one_elevational_sample",
+        ),
+    ],
+)
+def test_changing_a_probe_parameter_matches_a_new_simulator(rs, steps):
+    probes = [linear_probe(rs, **overrides) for overrides in steps]
+    assert_last_image_matches_a_new_simulator(rs, probes, linear_probe(rs, **steps[-1]))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("parameter", "value"), [("speed_of_sound", 1.40), ("frequency", 3.5)])
+def test_probe_setter_between_frames_matches_a_new_simulator(rs, parameter, value):
+    def one_probe_changed_between_frames():
+        probe = linear_probe(rs)
+        yield probe
+        getattr(probe, f"set_{parameter}")(value)
+        yield probe
+
+    assert_last_image_matches_a_new_simulator(
+        rs, one_probe_changed_between_frames(), linear_probe(rs, **{parameter: value})
+    )
+
+
+@pytest.mark.gpu
+def test_switching_to_a_radial_probe_and_back_matches_new_simulators(rs):
+    """A radial probe has no element spacing, so its lateral filter is a one-tap impulse."""
+    linear = linear_probe(rs)
+    radial = rs.RadialProbe(linear.get_pose(), frequency=7.5)
+    assert_last_image_matches_a_new_simulator(rs, [linear, radial], radial)
+    assert_last_image_matches_a_new_simulator(rs, [linear, radial, linear], linear)
+
+
 def png_pixels(response):
     from PIL import Image
 

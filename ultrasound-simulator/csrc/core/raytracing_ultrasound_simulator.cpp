@@ -217,39 +217,48 @@ RaytracingUltrasoundSimulator::RaytracingUltrasoundSimulator(World* world,
 }
 
 void RaytracingUltrasoundSimulator::update_psfs(const BaseProbe* probe, cudaStream_t stream) {
-  if (probe_frequency_ != probe->get_frequency()) {
-    probe_frequency_ = probe->get_frequency();
+  // The probe can be another one, or the same one changed by a setter, on every call. Drop a PSF
+  // when any value it is built from changes: compare exactly the arguments passed below.
+  const float axial_resolution = probe->get_axial_resolution();
+  const float frequency = probe->get_frequency();
+  if ((psf_ax_resolution_ != axial_resolution) || (psf_ax_frequency_ != frequency)) {
+    psf_ax_resolution_ = axial_resolution;
+    psf_ax_frequency_ = frequency;
     psf_ax_.reset();
+  }
+
+  const float lateral_resolution = probe->get_lateral_resolution();
+  const float element_spacing = probe->get_element_spacing();
+  if ((psf_lat_resolution_ != lateral_resolution) ||
+      (psf_lat_element_spacing_ != element_spacing)) {
+    psf_lat_resolution_ = lateral_resolution;
+    psf_lat_element_spacing_ = element_spacing;
     psf_lat_.reset();
   }
 
-  if (probe_element_spacing_ != probe->get_element_spacing()) {
-    probe_element_spacing_ = probe->get_element_spacing();
-    psf_lat_.reset();
-  }
-
-  if (probe_elevational_height_ != probe->get_elevational_height()) {
-    probe_elevational_height_ = probe->get_elevational_height();
+  // Also checked for a probe with one elevational sample, which does not use this PSF: the next
+  // probe with several samples must not find one built from an older spatial frequency.
+  const float elevational_spatial_frequency = probe->get_elevational_spatial_frequency();
+  if (psf_elev_spatial_frequency_ != elevational_spatial_frequency) {
+    psf_elev_spatial_frequency_ = elevational_spatial_frequency;
     psf_elev_.reset();
   }
 
   if (!psf_ax_) {
     const float k = SAMPLING_FREQ * 1e-6;  // [1/us]
-    psf_ax_ = create_gaussian_psf(stream, probe->get_axial_resolution(), k, probe->get_frequency());
+    psf_ax_ = create_gaussian_psf(stream, axial_resolution, k, frequency);
   }
 
   if (!psf_lat_) {
-    const float element_spacing = probe->get_element_spacing();
     if (std::isfinite(element_spacing) && (element_spacing > 0.0f)) {
-      psf_lat_ =
-          create_gaussian_psf(stream, probe->get_lateral_resolution(), 1.f / element_spacing);
+      psf_lat_ = create_gaussian_psf(stream, lateral_resolution, 1.f / element_spacing);
     } else {
       psf_lat_ = create_impulse_psf(stream);
     }
   }
 
   if ((probe->get_num_el_samples() > 1) && !psf_elev_) {
-    psf_elev_ = create_gaussian_psf(stream, 2.f, probe->get_elevational_spatial_frequency());
+    psf_elev_ = create_gaussian_psf(stream, 2.f, elevational_spatial_frequency);
   }
 }
 

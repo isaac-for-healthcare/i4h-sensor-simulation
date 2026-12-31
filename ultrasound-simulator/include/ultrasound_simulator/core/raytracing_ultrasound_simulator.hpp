@@ -138,11 +138,14 @@ class RaytracingUltrasoundSimulator {
 
   CudaMemory pipeline_params_;
 
-  float probe_frequency_ = 0.f;
+  // Each PSF is cached with the probe values it was built from, see update_psfs()
+  float psf_ax_resolution_ = 0.f;
+  float psf_ax_frequency_ = 0.f;
   std::unique_ptr<CudaMemory> psf_ax_;
-  float probe_element_spacing_ = 0.f;
+  float psf_lat_resolution_ = 0.f;
+  float psf_lat_element_spacing_ = 0.f;
   std::unique_ptr<CudaMemory> psf_lat_;
-  float probe_elevational_height_ = 0.f;
+  float psf_elev_spatial_frequency_ = 0.f;
   std::unique_ptr<CudaMemory> psf_elev_;
   CudaMemory psf_tmp_;
 
