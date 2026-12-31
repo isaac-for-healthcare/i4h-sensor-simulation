@@ -723,6 +723,16 @@ def test_switching_between_shipped_probes_matches_a_new_simulator(rs, before, af
         pytest.param([{}, {"speed_of_sound": 1.40}], id="speed_of_sound"),
         pytest.param([{}, {"frequency": 3.5}], id="frequency"),
         pytest.param([{}, {"elevational_height": 7.0}], id="elevational_height"),
+        # Only the element spacing changes.
+        pytest.param([{}, {"width": 25.0}], id="width"),
+        # Same wavelength, so only the cosine modulation of the axial filter changes.
+        pytest.param(
+            [
+                {"frequency": 7.5, "speed_of_sound": 1.5},
+                {"frequency": 7.0, "speed_of_sound": 1.4},
+            ],
+            id="frequency_at_the_same_wavelength",
+        ),
         # The frequency changes while the elevational filter is not in use.
         pytest.param(
             [{}, {"num_el_samples": 1, "frequency": 3.5}, {"frequency": 3.5}],

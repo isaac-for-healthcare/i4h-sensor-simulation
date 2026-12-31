@@ -218,7 +218,7 @@ RaytracingUltrasoundSimulator::RaytracingUltrasoundSimulator(World* world,
 
 void RaytracingUltrasoundSimulator::update_psfs(const BaseProbe* probe, cudaStream_t stream) {
   // The probe can be another one, or the same one changed by a setter, on every call. Drop a PSF
-  // when any value it is built from changes: compare exactly the arguments passed below.
+  // when any probe value that determines its coefficients changes.
   const float axial_resolution = probe->get_axial_resolution();
   const float frequency = probe->get_frequency();
   if ((psf_ax_resolution_ != axial_resolution) || (psf_ax_frequency_ != frequency)) {
