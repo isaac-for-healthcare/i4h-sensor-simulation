@@ -726,7 +726,7 @@ def test_switching_between_shipped_probes_matches_a_new_simulator(rs, before, af
         pytest.param([{}, {"num_el_samples": 5}], id="num_el_samples"),
         # Of the filter inputs, only the element spacing changes.
         pytest.param([{}, {"width": 25.0}], id="width"),
-        # Same wavelength, so only the cosine modulation of the axial filter changes.
+        # Same wavelength, so no filter changes, but the attenuation does.
         pytest.param(
             [
                 {"frequency": 7.5, "speed_of_sound": 1.5},
@@ -899,6 +899,100 @@ def test_lateral_blur_has_the_width_of_the_lateral_resolution(rs, name, f_num, o
     sigma = face / (lines - 1) / np.sqrt(2.0 * drop)
     print(f"lateral blur {sigma} mm, lateral resolution {resolution:.4f} mm")
     np.testing.assert_allclose(sigma, resolution, rtol=0.01)
+
+
+def pulse_envelope_db(wave_length, spacing, half_length):
+    """Return the envelope of the pulse around its peak, in dB.
+
+    The pulse is a cosine with the wavelength of the probe under a Gaussian with a standard
+    deviation of half a wavelength.
+    """
+    x = np.arange(-2048, 2048) * spacing
+    pulse = np.exp(-0.5 * (2.0 * x / wave_length) ** 2) * np.cos(2.0 * np.pi * x / wave_length)
+    spectrum = np.fft.fft(pulse)
+    spectrum[1:2048] *= 2.0
+    spectrum[2049:] = 0.0
+    envelope = np.abs(np.fft.ifft(spectrum))[2048 - half_length : 2048 + half_length + 1]
+    return 20.0 * np.log10(envelope / envelope[half_length])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("t_far", [90.0, 180.0, 270.0])
+@pytest.mark.parametrize(
+    ("name", "speed_of_sound"),
+    [("curvilinear", 1.54), ("linear", 1.54), ("phased", 1.54), ("phased", 1.20)],
+)
+def test_axial_pulse_has_the_same_length_at_every_scan_depth(rs, name, speed_of_sound, t_far):
+    entry = load(PROBES_JSON)[name]
+    kwargs = {**entry["kwargs"], "speed_of_sound": speed_of_sound}
+    wave_length = speed_of_sound / kwargs["frequency"]
+    spacing = t_far / (4096 - 1)
+
+    raw, scanlines = simulate_thin_plate(rs, entry["class"], t_far=t_far, **kwargs)
+    centre = kwargs["num_elements_x"] // 2
+    hit = np.flatnonzero(raw[centre])[0]
+    half = int(wave_length / spacing)
+    measured = scanlines[centre, hit - half : hit + half + 1] - scanlines[centre, hit]
+    expected = pulse_envelope_db(wave_length, spacing, half)
+    print(f"{measured[0]:.2f} dB at {half * spacing:.3f} mm, expected {expected[0]:.2f} dB")
+    np.testing.assert_allclose(measured, expected, atol=0.2)
+
+
+@pytest.mark.gpu
+def test_changing_the_scan_depth_matches_a_new_simulator(rs):
+    """The distance between the samples of a scanline changes with ``t_far``."""
+
+    def last_image(depths):
+        materials = rs.Materials()
+        world = scene_config.build_world(load(MULTI_CUBE_JSON), materials, rs, "mesh")
+        simulator = rs.RaytracingUltrasoundSimulator(world, materials)
+        sim_params = scene_config.build_sim_params(rs)
+        sim_params.enable_cuda_timing = False
+        for t_far in depths:
+            sim_params.t_far = t_far
+            image = simulator.simulate(linear_probe(rs), sim_params).copy()
+        return image
+
+    np.testing.assert_array_equal(last_image([180.0, 90.0]), last_image([90.0]))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("t_far", [90.0, 180.0, 500.0])
+def test_depth_gain_follows_the_depth(rs, t_far):
+    """The gain is 0 dB at the probe, 28 dB at 400 mm, linear in between and constant beyond.
+
+    Without blur the only processing of an echo is its gain. One simulator renders two scan
+    depths, so a gain curve kept from the first one fails too.
+    """
+    depths = np.array([0.2, 0.5, 0.78, 0.9]) * t_far
+    lines = [48, 96, 160, 208]
+    materials = rs.Materials()
+    world = rs.World("water")
+    for line, depth in zip(lines, depths):
+        x = (line / 256 - 0.5) * 50.0
+        # The front face is at the depth, and the back face is beyond the scan depth.
+        box = scene_config.box_geometry([x, 0.0, depth + t_far / 2.0], [0.05, 10.0, t_far])
+        world.add(rs.Mesh(*box, materials.get_index("bone")))
+    simulator = rs.RaytracingUltrasoundSimulator(world, materials)
+    sim_params = scene_config.build_sim_params(rs)
+    sim_params.enable_cuda_timing = False
+    sim_params.use_scattering = False
+    sim_params.conv_psf = False
+    pose = rs.Pose(np.zeros(3, dtype=np.float32), np.zeros(3, dtype=np.float32))
+    probe = rs.LinearArrayProbe(pose, num_elements_x=256, width=50.0, frequency=7.5)
+    sim_params.t_far = 0.7 * t_far
+    simulator.simulate(probe, sim_params)
+    sim_params.t_far = t_far
+    result = simulator.simulate_with_metadata(probe, sim_params)
+
+    raw = np.abs(result["rf_data"][lines])
+    np.testing.assert_array_equal(np.count_nonzero(raw, axis=1), 1)
+    hits = raw.argmax(axis=1)
+    np.testing.assert_allclose(hits * t_far / (4096 - 1), depths, atol=t_far / 4096)
+    gain = result["scanlines"][lines, hits] - 20.0 * np.log10(raw.max(axis=1))
+    expected = np.minimum(depths, 400.0) * 28.0 / 400.0
+    print(f"gain {gain - gain[0]} dB, expected {expected - expected[0]} dB")
+    np.testing.assert_allclose(gain - gain[0], expected - expected[0], atol=0.05)
 
 
 def png_pixels(response):

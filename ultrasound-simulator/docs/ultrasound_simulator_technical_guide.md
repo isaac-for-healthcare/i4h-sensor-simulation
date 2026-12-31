@@ -21,7 +21,7 @@ see further definitions in [Helpful Definitions](#6-helpful-definitions)
 The Point Spread Function (PSF) represents how the imaging system responds to a point reflector and defines the theoretical resolution of the ultrasound image. In our ray-based simulator:
 
 - **PSF Implementation**: We model the PSF as a Gaussian kernel modulated by a cosine function with parameters based on:
-  - Probe frequency (axial resolution)
+  - Wavelength (axial resolution, half a wavelength), over the distance between samples, `t_far / (buffer_size - 1)`. A wavelength shorter than two samples cannot be represented
   - Wavelength and F-number (lateral resolution, `wavelength * f_num`), over the element spacing
   - Elevational plane distance, `elevational_height / num_el_samples`, with a fixed blur width (2 mm standard deviation)
 
@@ -222,7 +222,7 @@ After ray-tracing has populated the scanlines with raw reflection data, the data
 2. **Time Gain Compensation**: Apmplifying over propagation distance
    - Implementation: [`csrc/core/raytracing_ultrasound_simulator.cpp` – Time-Gain-Compensation in `RaytracingUltrasoundSimulator::simulate()`]
    - Deeper tissues naturally return weaker echoes due to attenuation
-   - The TGC applies a depth-dependent amplification using a piecewise linear curve
+   - The TGC applies a depth-dependent amplification using a piecewise linear curve: 0 dB at the probe, 28 dB at 40 cm, constant beyond
    - This allows for constant structure brightness as is with the TGC controls on clinical machines
 
 3. **Envelope Detection**: Extracting the Signal Amplitude
